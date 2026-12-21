@@ -98,10 +98,15 @@ def reprovision_widevine(dev, wait: float = 12.0) -> list[str]:
     ensure_root(dev)
     services = _widevine_hal_services(dev)
     if not services:
-        raise DeviceError(
-            "no Widevine DRM HAL init service found (looked for an "
-            "init.svc.* entry containing 'widevine'); cannot force a reprovision"
-        )
+        # Android 11+: the Widevine HAL ships in an APEX and can be started
+        # on demand -- there may be no init.svc.*widevine* entry to restart.
+        # Wipe the credential stores and continue; a running (unprovisioned)
+        # HAL can be hooked in place. Note: if the CDM is already provisioned
+        # and caches credentials outside these stores, this will not
+        # de-provision it.
+        for store in _MEDIADRM_STORES:
+            dev.shell(f"rm -rf {store}/* 2>/dev/null")
+        return []
     old_pids = _widevine_hal_pids(dev)
     for store in _MEDIADRM_STORES:
         dev.shell(f"rm -rf {store}/* 2>/dev/null")
