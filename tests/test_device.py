@@ -40,6 +40,19 @@ def test_build_wvd_accepts_a_der_private_key():
     assert dev.private_key is not None
 
 
+def test_build_wvd_rejects_a_public_key():
+    # A memory-scan/heuristic candidate may be an RSA public key; pywidevine's
+    # Device.loads accepts it, but it is useless for license challenges.
+    key = RSA.generate(2048)
+    pub_der = key.public_key().export_key("DER")
+    cid = ClientIdentification()
+    cid.type = ClientIdentification.TokenType.DRM_DEVICE_CERTIFICATE
+    identity = DeviceIdentity(client_id=cid.SerializeToString(), private_key=pub_der, system_id=7283)
+
+    with pytest.raises(ValueError, match="private key"):
+        build_wvd(identity)
+
+
 def _client_id() -> ClientIdentification:
     cid = ClientIdentification()
     cid.type = ClientIdentification.TokenType.DRM_DEVICE_CERTIFICATE

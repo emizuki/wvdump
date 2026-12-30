@@ -90,7 +90,10 @@ def normalize_private_key(key: bytes) -> bytes:
     wrapped/encrypted key handed to LoadDeviceRSAKey.
     """
     from Crypto.PublicKey import RSA
-    return RSA.import_key(key).export_key("PEM")
+    imported = RSA.import_key(key)
+    if not imported.has_private():
+        raise ValueError("not an RSA private key (got a public key)")
+    return imported.export_key("PEM")
 
 
 def build_wvd(identity: DeviceIdentity) -> bytes:

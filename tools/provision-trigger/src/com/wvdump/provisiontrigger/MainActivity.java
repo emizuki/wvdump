@@ -50,10 +50,31 @@ public class MainActivity extends Activity implements Runnable {
     @Override
     public void run() {
         try {
-            relay(pssh);
-            Log.i(TAG, "provisioning relay complete");
+            byte[] licenseRequest = relay(pssh);
+            saveLicenseRequest(licenseRequest);
+            Log.i(TAG, "provisioning relay complete ("
+                    + licenseRequest.length + "-byte license request)");
         } catch (Throwable t) {
             Log.e(TAG, "provisioning relay failed", t);
+        }
+    }
+
+    /** Save the Java-layer license request (KeyRequest.getData()) so it can
+     *  be parsed for ClientIdentification even when the HAL has no native
+     *  PrepareKeyRequest export to hook. */
+    private void saveLicenseRequest(byte[] data) {
+        java.io.File dir = getExternalFilesDir(null);
+        if (dir == null) {
+            Log.e(TAG, "no external files dir for license request");
+            return;
+        }
+        if (!dir.exists()) dir.mkdirs();
+        java.io.File out = new java.io.File(dir, "license_request.bin");
+        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+            fos.write(data);
+            Log.i(TAG, "wrote license request to " + out.getAbsolutePath());
+        } catch (Throwable t) {
+            Log.e(TAG, "could not write license request", t);
         }
     }
 
@@ -65,7 +86,7 @@ public class MainActivity extends Activity implements Runnable {
         return Base64.decode(b64, Base64.DEFAULT);
     }
 
-    private static void relay(byte[] pssh) throws Exception {
+    private static byte[] relay(byte[] pssh) throws Exception {
         MediaDrm drm = new MediaDrm(WIDEVINE_UUID);
         try {
             try {
@@ -74,16 +95,19 @@ public class MainActivity extends Activity implements Runnable {
             } catch (NotProvisionedException expected) {
                 provision(drm);
             }
-            // Force PrepareKeyRequest in the HAL so wvdump captures the
-            // ClientIdentification (and the fresh certificate's identity).
+            // Force a license request in the HAL. On builds with native hooks
+            // this also triggers PrepareKeyRequest; on static-CDM builds the
+            // returned KeyRequest.getData() carries ClientIdentification to
+            // the Java layer, so save it for offline parsing.
             byte[] session = drm.openSession();
             try {
-                drm.getKeyRequest(
+                MediaDrm.KeyRequest request = drm.getKeyRequest(
                         session,
                         pssh,
                         "video/mp4",
                         MediaDrm.KEY_TYPE_STREAMING,
                         new HashMap<String, String>());
+                return request.getData();
             } finally {
                 drm.closeSession(session);
             }

@@ -18,7 +18,7 @@ from google.protobuf.message import DecodeError
 from wvdump.agent import AGENT_SOURCE
 from wvdump.capture import CaptureCollector, save_capture
 from wvdump.device import extract_client_id, save_wvd
-from wvdump.errors import FridaError, IncompleteIdentity
+from wvdump.errors import FridaError, IncompleteIdentity, UnsupportedCdm
 from wvdump.keybox import parse_keybox
 from wvdump.keys import fetch_keys
 from wvdump.models import CaptureTemplate, ContentKey, DeviceIdentity
@@ -49,7 +49,7 @@ def _hooks_all_zero(results) -> bool:
 
 
 _CDM_STATIC_MSG = (
-    "[wvdump] CDM exports not found -- this build statically links the CDM; "
+    "CDM exports not found -- this build statically links the CDM; "
     "extraction is not possible. The Widevine HAL exposes no hookable "
     "OEMCrypto exports (expected on Android 11+/API 34 APEX builds)."
 )
@@ -93,9 +93,13 @@ def run_device(dev, out_dir: str, timeout: float = 10.0, reprovision: bool = Fal
     This never raises for an incomplete/unusable capture -- Widevine L3
     provisioning varies across devices (e.g. some only ever expose a wrapped,
     non-importable RSA key -- the documented keybox-only case), and that is
-    an expected outcome, not a bug. On success, returns the `device.wvd`
-    path. Otherwise, it saves whatever raw buffers were captured (and a
-    parsed `keybox.json` if a full keybox arrived) under `out_dir`, logs an
+    an expected outcome, not a bug. The exception is a structurally
+    unsupported CDM: when every attached HAL process reports zero hookable
+    native exports (the stripped API 34+ / static-CDM case), it raises
+    UnsupportedCdm so the CLI can fail fast with a clear error instead of
+    waiting out the timeout. On success, returns the `device.wvd` path.
+    Otherwise, it saves whatever raw buffers were captured (and a parsed
+    `keybox.json` if a full keybox arrived) under `out_dir`, logs an
     actionable message, and returns `out_dir` itself.
     """
     out = Path(out_dir)
@@ -144,13 +148,11 @@ def run_device(dev, out_dir: str, timeout: float = 10.0, reprovision: bool = Fal
     session.on("log", on_log)
     hook_results = session.attach_all(invoke="hookNative")
     if _hooks_all_zero(hook_results):
-        print(_CDM_STATIC_MSG, flush=True)
-        return str(out)
+        raise UnsupportedCdm(_CDM_STATIC_MSG)
     if reprovision:
         prov_results = session.invoke("hookProvisioningKey")
         if _hooks_all_zero(prov_results):
-            print(_CDM_STATIC_MSG, flush=True)
-            return str(out)
+            raise UnsupportedCdm(_CDM_STATIC_MSG)
         # Only the plaintext key yields a usable .wvd, so wait for that
         # specifically rather than stopping at the wrapped key.
         done = lambda: state["client_id"] and state["rsa_key"] and state["rsa_plaintext"]

@@ -2,9 +2,11 @@ import argparse
 import base64
 import json
 
+import pytest
 from pywidevine.license_protocol_pb2 import ClientIdentification
 
 from wvdump import adb, cli, fridaserver, pipeline
+from wvdump.errors import DeviceError, UnsupportedCdm
 from wvdump.models import ContentKey, CaptureTemplate
 
 def test_run_keys_writes_keys_json(tmp_path, monkeypatch):
@@ -75,21 +77,20 @@ class _FakeHookCountSession:
         self.ran = True
 
 
-def test_run_device_fails_fast_when_no_cdm_exports_are_hookable(tmp_path, monkeypatch, capsys):
+def test_run_device_fails_fast_when_no_cdm_exports_are_hookable(tmp_path, monkeypatch):
     session = _FakeHookCountSession(None, native=[{"hooked": 0, "modules": []}])
     monkeypatch.setattr(pipeline, "WidevineSession", lambda *a, **kw: session)
 
-    result = pipeline.run_device(_FakeDevice(), str(tmp_path), timeout=30)
+    with pytest.raises(UnsupportedCdm) as excinfo:
+        pipeline.run_device(_FakeDevice(), str(tmp_path), timeout=30)
 
-    out = capsys.readouterr().out
-    assert result == str(tmp_path)
-    assert "CDM exports not found" in out
-    assert "statically links the CDM" in out
+    assert "CDM exports not found" in str(excinfo.value)
+    assert "statically links the CDM" in str(excinfo.value)
     assert not session.ran
 
 
 def test_run_device_reprovision_fails_fast_when_key_sniff_has_no_exports(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch
 ):
     session = _FakeHookCountSession(
         None, native=[{"hooked": 7}], provisioning=[{"hooked": 0}]
@@ -97,13 +98,61 @@ def test_run_device_reprovision_fails_fast_when_key_sniff_has_no_exports(
     monkeypatch.setattr(pipeline, "WidevineSession", lambda *a, **kw: session)
     monkeypatch.setattr(adb, "reprovision_widevine", lambda dev: ["vendor.drm-widevine-hal-1-1"])
 
-    result = pipeline.run_device(
-        _FakeDevice(), str(tmp_path), timeout=30, reprovision=True
-    )
+    with pytest.raises(UnsupportedCdm):
+        pipeline.run_device(_FakeDevice(), str(tmp_path), timeout=30, reprovision=True)
 
-    assert result == str(tmp_path)
-    assert "CDM exports not found" in capsys.readouterr().out
     assert not session.ran
+
+
+def test_cmd_device_returns_1_when_static_cdm_is_unsupported(monkeypatch, capsys):
+    class FakeDev:
+        serial = "emulator-5554"
+
+    monkeypatch.setattr(adb, "pick_device", lambda serial=None: FakeDev())
+    monkeypatch.setattr(fridaserver, "ensure_frida_server", lambda dev: None)
+
+    def fail_fast(dev, out_dir, timeout=10.0, reprovision=False):
+        raise UnsupportedCdm("CDM exports not found -- this build statically links the CDM")
+
+    monkeypatch.setattr(pipeline, "run_device", fail_fast)
+
+    rc = cli.main(["device", "--out", "out"])
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "CDM exports not found" in captured.err
+    assert "CDM exports not found" not in captured.out
+
+
+def test_main_turns_device_errors_into_clean_exit_1(monkeypatch, capsys):
+    def offline(serial=None):
+        raise DeviceError("device emulator-5554 went offline: closed")
+
+    monkeypatch.setattr(adb, "pick_device", offline)
+
+    assert cli.main(["device", "--out", "out"]) == 1
+    captured = capsys.readouterr()
+    assert "went offline" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_cmd_auto_returns_1_when_static_cdm_is_unsupported(monkeypatch, capsys):
+    class FakeDev:
+        serial = "emulator-5554"
+
+    monkeypatch.setattr(adb, "pick_device", lambda serial=None: FakeDev())
+    monkeypatch.setattr(fridaserver, "ensure_frida_server", lambda dev: None)
+
+    def fail_fast(dev, package, out_dir):
+        raise UnsupportedCdm("CDM exports not found -- this build statically links the CDM")
+
+    monkeypatch.setattr(pipeline, "run_auto", fail_fast)
+
+    rc = cli.main(["auto", "--package", "com.x"])
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "CDM exports not found" in captured.err
 
 
 def test_hooks_all_zero_only_when_every_process_reported_zero():

@@ -10,13 +10,17 @@ from wvdump.errors import DeviceError, DeviceOfflineError
 
 _MEDIADRM_STORES = ("/data/vendor/mediadrm", "/data/mediadrm")
 _INIT_SVC_RE = re.compile(r"\[init\.svc\.([^\]]+)\]:\s*\[(\w+)\]")
+# adbutils raises AdbError for protocol-level failures, but a dropped adb
+# server/transport can surface as a plain socket error (e.g. BrokenPipeError)
+# from the sync/host protocol as well.
+_TRANSPORT_ERRORS = (AdbError, OSError)
 
 
 def shell_checked(dev: adbutils.AdbDevice, cmd: str) -> str:
     """dev.shell() that turns transient transport errors into DeviceOfflineError."""
     try:
         return dev.shell(cmd)
-    except AdbError as exc:
+    except _TRANSPORT_ERRORS as exc:
         raise DeviceOfflineError(f"device {dev.serial} went offline: {exc}") from exc
 
 
@@ -24,7 +28,7 @@ def push_checked(dev: adbutils.AdbDevice, local: str, remote: str) -> None:
     """dev.sync.push() that turns transient transport errors into DeviceOfflineError."""
     try:
         dev.sync.push(local, remote)
-    except AdbError as exc:
+    except _TRANSPORT_ERRORS as exc:
         raise DeviceOfflineError(f"device {dev.serial} went offline: {exc}") from exc
 
 
@@ -55,7 +59,10 @@ def ensure_root(dev: adbutils.AdbDevice) -> None:
     out = shell_checked(dev, "id")
     if "uid=0" in out:
         return
-    dev.root()  # adbutils restarts adbd as root
+    try:
+        dev.root()  # adbutils restarts adbd as root
+    except _TRANSPORT_ERRORS as exc:
+        raise DeviceOfflineError(f"device {dev.serial} went offline: {exc}") from exc
     out = shell_checked(dev, "id")
     if "uid=0" not in out:
         raise DeviceError("adb root denied; device is not rootable")

@@ -110,7 +110,7 @@ def _start_server(dev, remote: str) -> None:
         # dies instantly. shell_v2 does not; use it when available.
         try:
             result = shell2(cmd, v2=True)
-        except AdbError as exc:
+        except (AdbError, OSError) as exc:
             raise DeviceOfflineError(
                 f"device {dev.serial} went offline: {exc}"
             ) from exc

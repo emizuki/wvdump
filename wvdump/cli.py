@@ -6,6 +6,7 @@ import re
 import sys
 
 from wvdump import __version__
+from wvdump.errors import WvdumpError
 
 
 def _device_out_dir(base: str, serial: str) -> str:
@@ -62,6 +63,7 @@ def _cmd_doctor(args) -> int:
 
 def _cmd_device(args) -> int:
     from wvdump.adb import pick_device
+    from wvdump.errors import UnsupportedCdm
     from wvdump.fridaserver import ensure_frida_server
     from wvdump.pipeline import run_device
     dev = pick_device(args.serial)
@@ -72,10 +74,15 @@ def _cmd_device(args) -> int:
     if timeout is None:
         timeout = 45.0 if args.reprovision else 10.0
     # run_device logs its own outcome (wrote device.wvd, or a fallback
-    # message with the raw artifacts it saved instead); it never raises for
-    # an incomplete/unusable capture.
-    run_device(dev, _device_out_dir(args.out, dev.serial),
-               timeout=timeout, reprovision=args.reprovision)
+    # message with the raw artifacts it saved instead) and never raises for an
+    # incomplete/unusable capture -- except a structurally unsupported static
+    # CDM, which must fail the command (exit 1) rather than look successful.
+    try:
+        run_device(dev, _device_out_dir(args.out, dev.serial),
+                   timeout=timeout, reprovision=args.reprovision)
+    except UnsupportedCdm as exc:
+        print(f"wvdump device: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -125,11 +132,17 @@ def _cmd_capture(args) -> int:
 
 def _cmd_auto(args) -> int:
     from wvdump.adb import pick_device
+    from wvdump.errors import UnsupportedCdm
     from wvdump.fridaserver import ensure_frida_server
     from wvdump.pipeline import run_auto
     dev = pick_device(args.serial)
     ensure_frida_server(dev)
-    for k in run_auto(dev, args.package, _device_out_dir(args.out, dev.serial)):
+    try:
+        keys = run_auto(dev, args.package, _device_out_dir(args.out, dev.serial))
+    except UnsupportedCdm as exc:
+        print(f"wvdump auto: {exc}", file=sys.stderr)
+        return 1
+    for k in keys:
         print(f"{k.kid}:{k.key}")
     return 0
 
@@ -204,7 +217,13 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "func", None) is None:
         parser.print_help()
         return 0
-    return args.func(args)
+    try:
+        return args.func(args)
+    except WvdumpError as exc:
+        # Device/transport/Frida errors should be a clean non-zero exit, not
+        # a traceback (e.g. a device that went offline and never returned).
+        print(f"wvdump: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

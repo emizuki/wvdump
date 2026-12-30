@@ -330,10 +330,13 @@ adb shell am start -n com.wvdump.provisiontrigger/.MainActivity \
   --es pssh <BASE64_PSSH>
 ```
 
-Check `adb logcat -s wvdump-trigger` for the relay result. Verified live on a
-fresh API 28 `google_apis/arm64-v8a` AVD: the relay captured the plaintext RSA
-key at `ncmqbmbc#arg5`, delivered the `PrepareKeyRequest` buffer, and wrote a
-valid ~3 KB `device.wvd`. The core of the flow is the same in any Android app:
+Check `adb logcat -s wvdump-trigger` for the relay result. The helper also
+writes the Java-layer `KeyRequest.getData()` to
+`/sdcard/Android/data/com.wvdump.provisiontrigger/files/license_request.bin`.
+Verified live on a fresh API 28 `google_apis/arm64-v8a` AVD: the relay
+captured the plaintext RSA key at `ncmqbmbc#arg5`, delivered the
+`PrepareKeyRequest` buffer, and wrote a valid ~3 KB `device.wvd`. The core of
+the flow is the same in any Android app:
 
 ```java
 MediaDrm.ProvisionRequest req = drm.getProvisionRequest();
@@ -360,15 +363,27 @@ drm.provideProvisionResponse(body.toByteArray());
 
 ## Limitations
 
-**Statically linked CDM (API 34+).** On API 34 `google_apis/x86_64`, the
-Widevine HAL is `android.hardware.drm-service.widevine` from the
-`com.google.android.widevine` APEX and the CDM is statically linked into that
-stripped binary — there is no `libwvhidl.so` and no exported OEMCrypto
-symbols. The agent reports `{"hooked": 0}` from `hookNative` /
-`hookProvisioningKey` and `wvdump` now fails fast with
-`CDM exports not found -- this build statically links the CDM; extraction is
-not possible` instead of waiting out the timeout. Provisioning itself still
-works via the relay above, but native capture is not possible on such builds.
+**Statically linked CDM (API 34+).** On API 34, the Widevine HAL is
+`android.hardware.drm-service.widevine` from the `com.google.android.widevine`
+APEX and the CDM is statically linked into that stripped binary — there is no
+`libwvhidl.so` and no exported OEMCrypto symbols. The agent reports
+`{"hooked": 0}` from `hookNative` / `hookProvisioningKey` and `wvdump` now
+fails fast (stderr error, exit code 1) with `CDM exports not found -- this
+build statically links the CDM; extraction is not possible` instead of waiting
+out the timeout. Provisioning itself still works via the relay above, but
+native capture is not possible on such builds.
+
+The option-2 prototype (`tools/prototype_static_cdm.py` + the agent's
+`startStaticWatch`/`scanStaticMemory` RPCs) was tested live on a fresh API 34
+`google_apis/arm64-v8a` AVD. Capturing `ClientIdentification` from the Java
+`MediaDrm.getKeyRequest().getData()` works on API 34 (2889-byte license
+request -> 2428-byte client id, 2048-bit certificate key). However, symbol-free
+libc `memcpy`/`memmove` hooks plus writable-memory scans (20–250 ms interval)
+produced only false-positive DER sequences (public keys / non-RSA ASN.1), no
+matching private key; the same scan does recover the matching key on API 28.
+Static API 34 capture therefore still needs binary reverse engineering
+(per-build offset/signature hooks) or an older emulator image with
+`libwvhidl.so`; the prototype is kept as the measurement harness.
 
 **`capture` and Frida 17's Java bridge.** Frida 17 no longer exposes the
 `Java` bridge in a plain agent script's global scope. This is handled by

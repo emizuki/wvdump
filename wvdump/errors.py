@@ -21,6 +21,10 @@ class NoWidevineProcess(WvdumpError):
     """No Widevine/DRM process was found to hook."""
 
 
+class UnsupportedCdm(WvdumpError):
+    """The Widevine HAL exposes no hookable CDM exports (e.g. static CDM)."""
+
+
 class IncompleteIdentity(WvdumpError):
     """Device identity lacked a client_id or RSA private key (e.g. keybox-only)."""
 

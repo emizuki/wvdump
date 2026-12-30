@@ -303,6 +303,130 @@ function hookProvisioningKey() {
     return { hooked: hooked };
 }
 
+// --- Symbol-free static-CDM experiment -------------------------------------
+//
+// On API 34+ APEX builds the CDM is statically linked into the stripped
+// `android.hardware.drm-service.widevine` binary and exposes no OEMCrypto
+// exports, so hookNative/hookProvisioningKey install 0 interceptors. This
+// prototype instead looks for the plaintext DER RSA key by:
+//   1. hooking libc memcpy/memmove during the provisioning window and
+//      checking 600..4000-byte buffers for a DER SEQUENCE, and
+//   2. periodically scanning writable memory for the same DER pattern.
+// Both feed scanForDerKey(), which emits a normal plaintext device_rsa_key
+// message; the controller validates candidates with RSA.import_key().
+var _staticWatchTimer = null;
+var _staticSeen = {};
+
+function _scanWritableMemory() {
+    var matches = 0;
+    Process.enumerateRanges("rw-").forEach(function (range) {
+        // Skip huge/reserved regions; the key buffer is small and lives in
+        // normal heap/data mappings.
+        if (range.size > 64 * 1024 * 1024) return;
+        try {
+            // Scan the exact 2-byte DER SEQUENCE-long-form header; Frida 17's
+            // memory scan pattern parser does not accept wildcards here.
+            var found = Memory.scanSync(range.base, range.size, "30 82");
+            found.forEach(function (m) {
+                try {
+                    var head = new Uint8Array(m.address.readByteArray(4));
+                    var len = (head[2] << 8 | head[3]) + 4;
+                    if (len < 600 || len > 4000) return;
+                    scanForDerKey(m.address, "mem-scan", _staticSeen);
+                    matches++;
+                } catch (e) { /* mapping changed under us */ }
+            });
+        } catch (e) { /* unreadable/unmapped range */ }
+    });
+    return matches;
+}
+
+function _hookLibcCopies() {
+    var hooked = 0;
+    var mod;
+    try { mod = Process.getModuleByName("libc.so"); } catch (e) { return 0; }
+    var addresses = {};
+    ["memcpy", "memmove", "__memcpy_chk", "__memmove_chk", "mempcpy"].forEach(function (name) {
+        try {
+            if (typeof mod.getExportByName === "function") {
+                var addr = mod.getExportByName(name);
+                if (addr !== null && !addr.isNull()) {
+                    addresses[name] = addr;
+                    return;
+                }
+            }
+        } catch (e) { /* fall back to enumerateExports */ }
+        try {
+            mod.enumerateExports().forEach(function (exp) {
+                if (exp.name === name) addresses[name] = exp.address;
+            });
+        } catch (e) { /* ignore */ }
+    });
+    Object.keys(addresses).forEach(function (name) {
+        try {
+            Interceptor.attach(addresses[name], {
+                onEnter: function (args) {
+                    try {
+                        var n = args[2].toInt32();
+                        if (n < 600 || n > 4000) return;
+                        scanForDerKey(args[0], name + "-dst", _staticSeen);
+                        scanForDerKey(args[1], name + "-src", _staticSeen);
+                    } catch (e) { /* ignore bad pointers */ }
+                }
+            });
+            hooked++;
+        } catch (e) { /* ignore */ }
+    });
+    return hooked;
+}
+
+function _isWidevineHalProcess() {
+    try {
+        return Process.enumerateModules().some(function (m) {
+            var name = (m.name || "").toLowerCase();
+            var path = (m.path || "").toLowerCase();
+            return name === "libwvhidl.so" || path.indexOf("widevine") !== -1;
+        });
+    } catch (e) {
+        return false;
+    }
+}
+
+function startStaticWatch(intervalMs) {
+    if (_staticWatchTimer !== null) {
+        clearInterval(_staticWatchTimer);
+        _staticWatchTimer = null;
+    }
+    _staticSeen = {};
+    if (!_isWidevineHalProcess()) {
+        emit("log", { message: "static watch skipped: not the Widevine HAL process" });
+        return { copies: 0, intervalMs: 0, skipped: true };
+    }
+    var copies = _hookLibcCopies();
+    var ms = (intervalMs && intervalMs > 0) ? intervalMs : 250;
+    _staticWatchTimer = setInterval(function () {
+        try { _scanWritableMemory(); } catch (e) { /* ignore */ }
+    }, ms);
+    emit("log", {
+        message: "static watch installed: libc copy hooks=" + copies +
+                 " scan interval=" + ms + "ms"
+    });
+    return { copies: copies, intervalMs: ms, skipped: false };
+}
+
+function stopStaticWatch() {
+    if (_staticWatchTimer !== null) {
+        clearInterval(_staticWatchTimer);
+        _staticWatchTimer = null;
+    }
+    return { stopped: true, seen: Object.keys(_staticSeen).length };
+}
+
+function scanStaticMemory() {
+    var matches = _scanWritableMemory();
+    return { matches: matches, seen: Object.keys(_staticSeen).length };
+}
+
 // --- Java hooks ------------------------------------------------------------
 
 // Pending MediaDrm challenges with the PSSH each was asked for. A license
@@ -616,4 +740,7 @@ rpc.exports = {
     hookNative: hookNative,
     hookJava: hookJava,
     hookProvisioningKey: hookProvisioningKey,
+    startStaticWatch: startStaticWatch,
+    stopStaticWatch: stopStaticWatch,
+    scanStaticMemory: scanStaticMemory,
 };

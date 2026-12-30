@@ -95,10 +95,13 @@ class WidevineSession:
         if pid is not None:
             self._device.resume(pid)
 
-    def invoke(self, export_name: str) -> list:
+    def invoke(self, export_name: str, *args) -> list:
         """Call a named rpc export on every currently loaded script and
         return each script's result (the hook exports report {"hooked": N})."""
-        return [getattr(script.exports, export_name)() for script in self._scripts]
+        return [
+            getattr(script.exports, export_name)(*args)
+            for script in self._scripts
+        ]
 
     def run(self, timeout: float | None = None, until: Callable[[], bool] | None = None) -> None:
         """Pump the Frida message loop for up to `timeout` seconds, or until
