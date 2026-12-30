@@ -25,6 +25,36 @@ from wvdump.models import CaptureTemplate, ContentKey, DeviceIdentity
 from wvdump.session import WidevineSession
 
 
+def _hooks_all_zero(results) -> bool:
+    """True when every process that reported a hook count reported zero.
+
+    The agent's hookNative/hookProvisioningKey RPC exports return
+    ``{"hooked": N}``. A stripped API 34+ HAL that statically links the CDM
+    exposes no hookable exports, so N is 0 in every process and waiting for
+    signals is pointless. Fake/legacy sessions that return None or an
+    unparseable result are left alone (False) so existing callers still run.
+    """
+    if isinstance(results, dict):
+        results = [results]
+    if not results:
+        return False
+    counts = []
+    for result in results:
+        if isinstance(result, dict) and "hooked" in result:
+            try:
+                counts.append(int(result["hooked"]))
+            except (TypeError, ValueError):
+                return False
+    return bool(counts) and all(count == 0 for count in counts)
+
+
+_CDM_STATIC_MSG = (
+    "[wvdump] CDM exports not found -- this build statically links the CDM; "
+    "extraction is not possible. The Widevine HAL exposes no hookable "
+    "OEMCrypto exports (expected on Android 11+/API 34 APEX builds)."
+)
+
+
 def run_keys_from_template(wvd_path: str, template: CaptureTemplate, out_path: str) -> list[ContentKey]:
     """Fetch content keys for an already-built template and write them out.
 
@@ -75,8 +105,10 @@ def run_device(dev, out_dir: str, timeout: float = 10.0, reprovision: bool = Fal
         services = reprovision_widevine(dev)
         print(
             f"[wvdump] forced a fresh Widevine provision (restarted {services}); "
-            "play protected content now so the CDM re-provisions and the "
-            "plaintext device key is captured."
+            "trigger provisioning now so the CDM re-provisions and the "
+            "plaintext device key is captured: play protected content, or on "
+            "emulators run the relay helper described in README "
+            "'Emulator provisioning relay'."
         )
     # NOTE: "client_id" here holds the raw buffer captured at PrepareKeyRequest,
     # which is the Widevine LICENSE REQUEST (or its SignedMessage wrapper), not
@@ -110,9 +142,15 @@ def run_device(dev, out_dir: str, timeout: float = 10.0, reprovision: bool = Fal
     session.on("device_rsa_key", on_rsa_key)
     session.on("keybox", on_keybox)
     session.on("log", on_log)
-    session.attach_all(invoke="hookNative")
+    hook_results = session.attach_all(invoke="hookNative")
+    if _hooks_all_zero(hook_results):
+        print(_CDM_STATIC_MSG, flush=True)
+        return str(out)
     if reprovision:
-        session.invoke("hookProvisioningKey")
+        prov_results = session.invoke("hookProvisioningKey")
+        if _hooks_all_zero(prov_results):
+            print(_CDM_STATIC_MSG, flush=True)
+            return str(out)
         # Only the plaintext key yields a usable .wvd, so wait for that
         # specifically rather than stopping at the wrapped key.
         done = lambda: state["client_id"] and state["rsa_key"] and state["rsa_plaintext"]

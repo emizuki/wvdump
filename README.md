@@ -81,11 +81,16 @@ uv run wvdump device --reprovision --out out
 
 This wipes the cached Widevine credentials and restarts the DRM HAL so the
 CDM provisions a fresh device certificate; the plaintext device RSA key is
-only exposed during that provisioning. **Play protected content while it
-runs** (e.g. the media3 demo against the public Widevine UAT test stream) so
-the CDM re-provisions and issues a license request. All apps re-provision
-automatically afterwards, so the effect is transient but disruptive — hence
-it is opt-in. See *Producing a usable `.wvd`* below.
+only exposed during that provisioning. While `wvdump` is waiting, trigger a
+fresh provision + license request:
+
+- on devices where playback auto-provisions, play protected content (e.g.
+  the media3 demo against the public Widevine UAT test stream);
+- on emulator images that **never** auto-provision, run the manual
+  provisioning relay described in *Emulator provisioning relay* below.
+
+All apps re-provision automatically afterwards, so the effect is transient
+but disruptive — hence it is opt-in. See *Producing a usable `.wvd`* below.
 
 ### `capture`
 
@@ -161,9 +166,11 @@ how it was matched: `body` (POST bytes carry the MediaDrm challenge) >
 `length` (Content-Length equals the challenge's raw or base64 size) > `url`
 (license-looking URL while a challenge is pending). `capture` (single) only
 stops early on `body`/`length` matches; a `url`-only match is reported with a
-warning. `frida-server` startup is hardened: `nohup` launch, 30 s poll, a
-3 s survival check and one retry, with device transport errors reported as a
-clean `DeviceError`.
+warning. `frida-server` startup is hardened: `nohup` launch, a 90 s poll with
+progress every 10 s, a 3 s survival check and one retry. Transient
+`device offline` transport errors are waited out and the server is re-checked
+(and restarted if the offline transition killed it), with terminal transport
+errors reported as a clean `DeviceError`.
 
 ### `keys`
 
@@ -266,9 +273,102 @@ Caveats: the exact obfuscated function/argument is **build-specific** — the
 sniff scans broadly so it should adapt, but on a very different OEMCrypto
 build the plaintext may not surface this way (Google changed OEMCrypto on
 Android 11+). It also needs a rooted device (to wipe the credential store and
-restart the HAL) and a live playback to drive provisioning.
+restart the HAL) and a live license request to drive provisioning.
+
+## Emulator provisioning relay
+
+On some emulator images (reported on API 26 and API 34 `google_apis/x86_64`),
+wiping the cached credentials leaves the CDM unprovisioned **forever**: normal
+playback never provisions it, `MediaDrm.openSession()` keeps throwing
+`NotProvisionedException` (`ERROR_DRM_NOT_PROVISIONED`), no credential files
+appear, and there is no provisioning network traffic. The manual relay flow
+used by Android CTS and Google's RemoteProvisioner is required instead:
+
+1. `MediaDrm.openSession()` throws `NotProvisionedException` (if it succeeds
+   the CDM is already provisioned and you can skip to step 5).
+2. `MediaDrm.getProvisionRequest()` returns `{data, defaultUrl}`. `data` is
+   the CSM (171 bytes on an API 26 CDM, ~4.9 KB on API 34); `defaultUrl` is
+   Google's `https://www.googleapis.com/certificateprovisioning/v1/devicecertificates/create?key=...`
+   endpoint.
+3. **POST** `defaultUrl + "&signedRequest=" + new String(data)` with an
+   **empty body** and these headers:
+
+   ```
+   Accept: */*
+   User-Agent: Widevine CDM v1.0
+   Content-Type: application/json
+   Connection: close
+   ```
+
+   The response is a signed device certificate (~3.8–4.8 KB of JSON).
+4. `MediaDrm.provideProvisionResponse(response)` stores the certificate.
+5. `MediaDrm.openSession()` then `MediaDrm.getKeyRequest(session, pssh,
+   "video/mp4", MediaDrm.KEY_TYPE_STREAMING, params)` builds a license
+   request, which invokes the native `PrepareKeyRequest` hook so `wvdump`
+   captures the `ClientIdentification`. Any syntactically valid Widevine
+   PSSH works for the identity capture; pass your content's PSSH when you also
+   want a real license challenge.
+
+> **Gotcha:** the CSM must be in the `signedRequest` **URL query parameter**,
+> exactly as shown. Posting it as the request body returns HTTP 400
+> `"Invalid JSON payload received"`.
+
+A ready-to-build helper APK lives in `tools/provision-trigger/` (one
+Activity, no Gradle needed). Build it with the Android SDK build-tools + a
+JDK, install it, then start it **after** `wvdump device --reprovision` prints
+`forced a fresh Widevine provision`:
+
+```bash
+bash tools/provision-trigger/build.sh
+adb install -r tools/provision-trigger/build/provision-trigger.apk
+
+# terminal 1: wait for the fresh HAL, then the plaintext RSA key + client id
+uv run wvdump device --reprovision --out out
+
+# terminal 2: drive the relay (omit --es pssh to use the dummy test PSSH)
+adb shell am start -n com.wvdump.provisiontrigger/.MainActivity \
+  --es pssh <BASE64_PSSH>
+```
+
+Check `adb logcat -s wvdump-trigger` for the relay result. Verified live on a
+fresh API 28 `google_apis/arm64-v8a` AVD: the relay captured the plaintext RSA
+key at `ncmqbmbc#arg5`, delivered the `PrepareKeyRequest` buffer, and wrote a
+valid ~3 KB `device.wvd`. The core of the flow is the same in any Android app:
+
+```java
+MediaDrm.ProvisionRequest req = drm.getProvisionRequest();
+String signedUrl = req.getDefaultUrl()
+        + "&signedRequest=" + new String(req.getData());
+HttpURLConnection con = (HttpURLConnection) new URL(signedUrl).openConnection();
+con.setRequestMethod("POST");
+con.setDoOutput(true);
+con.setDoInput(true);
+con.setChunkedStreamingMode(0);
+con.setRequestProperty("Accept", "*/*");
+con.setRequestProperty("User-Agent", "Widevine CDM v1.0");
+con.setRequestProperty("Content-Type", "application/json");
+con.setRequestProperty("Connection", "close");
+try (OutputStream os = con.getOutputStream()) { os.write(new byte[0]); }
+if (con.getResponseCode() != 200) throw new IOException("HTTP " + con.getResponseCode());
+ByteArrayOutputStream body = new ByteArrayOutputStream();
+try (InputStream is = con.getInputStream()) {
+    byte[] buf = new byte[4096];
+    for (int n; (n = is.read(buf)) != -1; ) body.write(buf, 0, n);
+}
+drm.provideProvisionResponse(body.toByteArray());
+```
 
 ## Limitations
+
+**Statically linked CDM (API 34+).** On API 34 `google_apis/x86_64`, the
+Widevine HAL is `android.hardware.drm-service.widevine` from the
+`com.google.android.widevine` APEX and the CDM is statically linked into that
+stripped binary — there is no `libwvhidl.so` and no exported OEMCrypto
+symbols. The agent reports `{"hooked": 0}` from `hookNative` /
+`hookProvisioningKey` and `wvdump` now fails fast with
+`CDM exports not found -- this build statically links the CDM; extraction is
+not possible` instead of waiting out the timeout. Provisioning itself still
+works via the relay above, but native capture is not possible on such builds.
 
 **`capture` and Frida 17's Java bridge.** Frida 17 no longer exposes the
 `Java` bridge in a plain agent script's global scope. This is handled by

@@ -9,5 +9,8 @@
   "devDependencies": {
     "frida-compile": "19.0.5",
     "frida-java-bridge": "7.0.13"
+  },
+  "allowScripts": {
+    "frida@17.17.0": true
   }
 }

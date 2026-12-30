@@ -52,6 +52,68 @@ class _FakeSession:
         )
 
 
+class _FakeHookCountSession:
+    """Records whether the run loop was entered and reports hook counts."""
+
+    def __init__(self, agent_source, device_name=None, *, native, provisioning=None):
+        self._native = native
+        self._provisioning = provisioning
+        self.ran = False
+        self.invoked = []
+
+    def on(self, kind, handler):
+        pass
+
+    def attach_all(self, invoke=None):
+        return self._native
+
+    def invoke(self, export_name):
+        self.invoked.append(export_name)
+        return self._provisioning
+
+    def run(self, timeout=None, until=None):
+        self.ran = True
+
+
+def test_run_device_fails_fast_when_no_cdm_exports_are_hookable(tmp_path, monkeypatch, capsys):
+    session = _FakeHookCountSession(None, native=[{"hooked": 0, "modules": []}])
+    monkeypatch.setattr(pipeline, "WidevineSession", lambda *a, **kw: session)
+
+    result = pipeline.run_device(_FakeDevice(), str(tmp_path), timeout=30)
+
+    out = capsys.readouterr().out
+    assert result == str(tmp_path)
+    assert "CDM exports not found" in out
+    assert "statically links the CDM" in out
+    assert not session.ran
+
+
+def test_run_device_reprovision_fails_fast_when_key_sniff_has_no_exports(
+    tmp_path, monkeypatch, capsys
+):
+    session = _FakeHookCountSession(
+        None, native=[{"hooked": 7}], provisioning=[{"hooked": 0}]
+    )
+    monkeypatch.setattr(pipeline, "WidevineSession", lambda *a, **kw: session)
+    monkeypatch.setattr(adb, "reprovision_widevine", lambda dev: ["vendor.drm-widevine-hal-1-1"])
+
+    result = pipeline.run_device(
+        _FakeDevice(), str(tmp_path), timeout=30, reprovision=True
+    )
+
+    assert result == str(tmp_path)
+    assert "CDM exports not found" in capsys.readouterr().out
+    assert not session.ran
+
+
+def test_hooks_all_zero_only_when_every_process_reported_zero():
+    assert pipeline._hooks_all_zero([{"hooked": 0}])
+    assert pipeline._hooks_all_zero([{"hooked": 0}, {"hooked": 0}])
+    assert not pipeline._hooks_all_zero([{"hooked": 0}, {"hooked": 2}])
+    assert not pipeline._hooks_all_zero(None)
+    assert not pipeline._hooks_all_zero([])
+
+
 def test_run_device_falls_back_when_wvd_build_fails(tmp_path, monkeypatch):
     """Reproduces the live-integration finding: a captured RSA key that is
     wrapped/non-importable makes save_wvd raise ValueError (pywidevine's

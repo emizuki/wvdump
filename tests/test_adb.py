@@ -24,6 +24,22 @@ def test_shell_checked_wraps_adb_error():
         raise AssertionError("expected DeviceError")
 
 
+def test_push_checked_wraps_adb_error():
+    class Offline:
+        serial = "emulator-5554"
+        class _Sync:
+            def push(self, local, remote):
+                raise AdbError("device offline")
+        sync = _Sync()
+
+    try:
+        adb.push_checked(Offline(), "local", "remote")
+    except DeviceError as exc:
+        assert "emulator-5554" in str(exc) and "went offline" in str(exc)
+    else:
+        raise AssertionError("expected DeviceError")
+
+
 def test_shell_checked_passes_through_output():
     class Ok:
         serial = "emulator-5554"

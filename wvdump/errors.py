@@ -9,6 +9,10 @@ class DeviceError(WvdumpError):
     """adb/device problems: none found, multiple, or not rooted."""
 
 
+class DeviceOfflineError(DeviceError):
+    """The adb transport for the selected device dropped mid-command."""
+
+
 class FridaError(WvdumpError):
     """frida-server push/run or client/server version mismatch."""
 

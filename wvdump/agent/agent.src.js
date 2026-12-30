@@ -187,21 +187,29 @@ function attachExport(exp, lib) {
     try {
         if (name === '_lcc04' || name === '_oecc04' || name.indexOf('GetKeyData') !== -1) {
             hookGetKeyData(address, lib);
+            return true;
         } else if (name === '_lcc18' || name === '_oecc18' || name.indexOf('RewrapDeviceRSAKey') !== -1) {
             hookRewrapDeviceRSAKey(address, lib);
+            return true;
         } else if (name === '_lcc19' || name === '_oecc19' || name.indexOf('LoadDeviceRSAKey') !== -1) {
             hookLoadDeviceRSAKey(address, lib);
+            return true;
         } else if (name === 'OEMCrypto_LoadKeys_Back_Compat' || name.indexOf('LoadKeys') !== -1) {
             hookLoadKeys(address, lib);
+            return true;
         } else if (name.indexOf('PrepareKeyRequest') !== -1) {
             hookPrepareKeyRequest(address, lib);
+            return true;
         }
     } catch (e) {
         emit("log", { message: "attach failed for " + name + " in " + lib + ": " + e });
     }
+    return false;
 }
 
 function hookNative() {
+    var hooked = 0;
+    var modules = [];
     ["libwvhidl.so", "libwvdrmengine.so", "liboemcrypto.so", "libmediadrm.so"].forEach(function (lib) {
         var mod;
         try {
@@ -209,17 +217,24 @@ function hookNative() {
         } catch (e) {
             return; // library not loaded in this process -- no-op
         }
+        modules.push(lib);
         try {
             emit("log", { message: "hooking " + lib + " @ " + mod.base });
         } catch (e) { /* ignore */ }
         try {
             mod.enumerateExports().forEach(function (exp) {
-                attachExport(exp, lib);
+                if (attachExport(exp, lib)) hooked++;
             });
         } catch (e) {
             emit("log", { message: "enumerateExports failed for " + lib + ": " + e });
         }
     });
+    // Structured result so the controller can fail fast when the HAL is a
+    // stripped binary with the CDM statically linked (API 34+ APEX builds):
+    // 0 hookable exports means no native signal can ever arrive.
+    emit("native_hooks", { hooked: hooked, modules: modules });
+    emit("log", { message: "native hooks installed on " + hooked + " functions" });
+    return { hooked: hooked, modules: modules };
 }
 
 // --- Provisioning-time plaintext RSA key capture ---------------------------
@@ -285,6 +300,7 @@ function hookProvisioningKey() {
         } catch (e) { /* skip un-hookable exports */ }
     });
     emit("log", { message: "provisioning key sniff installed on " + hooked + " functions" });
+    return { hooked: hooked };
 }
 
 // --- Java hooks ------------------------------------------------------------

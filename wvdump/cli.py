@@ -152,9 +152,9 @@ def build_parser() -> argparse.ArgumentParser:
     device.add_argument("--reprovision", action="store_true",
                         help="force a fresh Widevine provision to capture the plaintext "
                              "device RSA key needed for a usable .wvd. Wipes cached "
-                             "Widevine credentials and restarts the DRM HAL (all apps "
-                             "re-provision automatically). Play protected content while "
-                             "this runs.")
+                             "Widevine credentials and restarts the DRM HAL. While this "
+                             "runs, play protected content or run the README's emulator "
+                             "provisioning relay helper.")
     device.set_defaults(func=_cmd_device)
 
     capture = sub.add_parser("capture", help="capture a pssh + license-request template from an app")

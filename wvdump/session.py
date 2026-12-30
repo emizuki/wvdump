@@ -53,21 +53,27 @@ class WidevineSession:
         self._scripts.append(script)
         return script
 
-    def attach_all(self, invoke: str | None = None) -> None:
+    def attach_all(self, invoke: str | None = None) -> list:
         """Attach the agent to every DRM/Widevine process on the device.
         If `invoke` is given (e.g. "hookNative"), call that rpc export on
         each freshly loaded script -- this is where the native OEMCrypto
         identity hooks belong, since they must run inside the DRM HAL
         process rather than the target app.
+
+        Returns one result per attached process (None when no export was
+        invoked). The native hook exports return {"hooked": N, ...}, which
+        callers use to fail fast when a build exposes no hookable CDM code.
         """
         targets = [p.name for p in self._device.enumerate_processes() if is_drm_process(p.name)]
         if not targets:
             raise NoWidevineProcess("no DRM/Widevine process found")
+        results = []
         for name in targets:
             frida_session = self._device.attach(name)
             script = self._load_script(frida_session)
-            if invoke:
-                getattr(script.exports, invoke)()
+            result = getattr(script.exports, invoke)() if invoke else None
+            results.append(result)
+        return results
 
     def attach_app(self, package: str, invoke: str | None = None, spawn: bool = True) -> None:
         """Attach the agent to the target app process by package/process
@@ -89,10 +95,10 @@ class WidevineSession:
         if pid is not None:
             self._device.resume(pid)
 
-    def invoke(self, export_name: str) -> None:
-        """Call a named rpc export on every currently loaded script."""
-        for script in self._scripts:
-            getattr(script.exports, export_name)()
+    def invoke(self, export_name: str) -> list:
+        """Call a named rpc export on every currently loaded script and
+        return each script's result (the hook exports report {"hooked": N})."""
+        return [getattr(script.exports, export_name)() for script in self._scripts]
 
     def run(self, timeout: float | None = None, until: Callable[[], bool] | None = None) -> None:
         """Pump the Frida message loop for up to `timeout` seconds, or until

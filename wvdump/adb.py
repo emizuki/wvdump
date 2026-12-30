@@ -6,18 +6,26 @@ import time
 import adbutils
 from adbutils.errors import AdbError
 
-from wvdump.errors import DeviceError
+from wvdump.errors import DeviceError, DeviceOfflineError
 
 _MEDIADRM_STORES = ("/data/vendor/mediadrm", "/data/mediadrm")
 _INIT_SVC_RE = re.compile(r"\[init\.svc\.([^\]]+)\]:\s*\[(\w+)\]")
 
 
 def shell_checked(dev: adbutils.AdbDevice, cmd: str) -> str:
-    """dev.shell() that turns transient transport errors into DeviceError."""
+    """dev.shell() that turns transient transport errors into DeviceOfflineError."""
     try:
         return dev.shell(cmd)
     except AdbError as exc:
-        raise DeviceError(f"device {dev.serial} went offline: {exc}") from exc
+        raise DeviceOfflineError(f"device {dev.serial} went offline: {exc}") from exc
+
+
+def push_checked(dev: adbutils.AdbDevice, local: str, remote: str) -> None:
+    """dev.sync.push() that turns transient transport errors into DeviceOfflineError."""
+    try:
+        dev.sync.push(local, remote)
+    except AdbError as exc:
+        raise DeviceOfflineError(f"device {dev.serial} went offline: {exc}") from exc
 
 
 def parse_abi(getprop_out: str) -> str:

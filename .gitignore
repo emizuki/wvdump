@@ -5,6 +5,7 @@ out/
 *.wvd
 dist/
 node_modules/
+tools/provision-trigger/build/
 
 # superpowers isolated worktrees
 .worktrees/
