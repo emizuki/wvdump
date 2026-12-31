@@ -346,11 +346,14 @@ def test_run_session_with_recovery_stops_gracefully_when_restart_fails(
     sessions = []
 
     class FakeSession:
+        def __init__(self):
+            self.closed = False
+
         def run(self, timeout=None, until=None):
             clock["t"] += timeout
 
         def close(self):
-            pass
+            self.closed = True
 
     def make_session():
         session = FakeSession()
@@ -373,6 +376,7 @@ def test_run_session_with_recovery_stops_gracefully_when_restart_fails(
     )
 
     assert result is sessions[0]
+    assert sessions[0].closed
     out = capsys.readouterr().out
     assert "restart failed" in out
     assert "re-attach failed" not in out

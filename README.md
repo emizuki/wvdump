@@ -172,13 +172,13 @@ closed), a 90 s poll with progress every 10 s, a 3 s survival check and one
 retry. Transient `device offline` transport errors are waited out and the
 server is re-checked and reused if it survived (no duplicate launch), or
 restarted if the offline transition killed it. During `device` capture,
-`capture`, and `capture --stream` windows liveness is checked every ~2 s: if
-`frida-server` disappears mid-capture the previous scripts are unloaded and
-the hooks are re-attached after restarting the server, preserving captured
-state and the remaining timeout (liveness is checked every ~2s for `device`
-and `capture`, ~5s for `capture --stream`). A failed restart or re-attach
-(e.g. the target process or DRM HAL is gone) is logged and the run stops with
-whatever was captured instead of raising. Live-tested on an API 28 arm64 AVD: killing
+`capture`, and `capture --stream` windows liveness is checked periodically
+(~2 s for `device`/`capture`, ~5 s for `capture --stream`): if `frida-server`
+disappears mid-capture the previous scripts are unloaded and the hooks are
+re-attached after restarting the server, preserving captured state and the
+remaining timeout. A failed restart (server did not come back up) or
+re-attach (e.g. the target process or DRM HAL is gone) is logged and the run
+stops with whatever was captured instead of raising. Live-tested on an API 28 arm64 AVD: killing
 `frida-server` mid-`--reprovision`, mid-`capture`, and mid-`capture --stream`
 all restarted and re-attached; the `--reprovision` run still wrote a valid
 `.wvd`. Terminal transport errors are reported as a clean `DeviceError`.

@@ -4,6 +4,10 @@ from wvdump import fridaserver, pipeline
 from wvdump.models import CaptureTemplate, ContentKey
 
 
+class _FakeDevice:
+    serial = "emulator-5554"
+
+
 class _FakeStreamSession:
     """Fires pssh + license_request messages synchronously on .run()."""
 
@@ -44,7 +48,7 @@ def test_run_capture_stream_saves_all_pairs(tmp_path, monkeypatch):
     )
     collected = []
     out = pipeline.run_capture_stream(
-        _FakeStreamSession(""), "com.example", str(tmp_path), timeout=0.05,
+        _FakeDevice(), "com.example", str(tmp_path), timeout=0.05,
         wvd=b"WVD", on_keys=lambda keys: collected.extend(keys),
     )
     assert (tmp_path / "capture-0001.json").exists()
@@ -66,7 +70,7 @@ def test_run_capture_stream_polls_liveness_less_often_than_default(tmp_path, mon
     monkeypatch.setattr(pipeline, "_run_session_with_recovery", spy)
 
     pipeline.run_capture_stream(
-        _FakeStreamSession(""), "com.example", str(tmp_path), timeout=30.0
+        _FakeDevice(), "com.example", str(tmp_path), timeout=30.0
     )
 
     assert seen.get("poll_seconds") >= 5.0
