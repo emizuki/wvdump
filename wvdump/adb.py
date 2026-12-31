@@ -12,8 +12,10 @@ _MEDIADRM_STORES = ("/data/vendor/mediadrm", "/data/mediadrm")
 _INIT_SVC_RE = re.compile(r"\[init\.svc\.([^\]]+)\]:\s*\[(\w+)\]")
 # adbutils raises AdbError for protocol-level failures, but a dropped adb
 # server/transport can surface as a plain socket error (e.g. BrokenPipeError)
-# from the sync/host protocol as well.
-_TRANSPORT_ERRORS = (AdbError, OSError)
+# from the sync/host protocol as well. Keep this to connection/timeout errors:
+# unrelated OSErrors (e.g. a local FileNotFoundError on push) must not be
+# misreported as "device went offline" and trigger an offline wait.
+_TRANSPORT_ERRORS = (AdbError, ConnectionError, TimeoutError)
 
 
 def shell_checked(dev: adbutils.AdbDevice, cmd: str) -> str:

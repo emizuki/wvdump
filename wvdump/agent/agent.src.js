@@ -207,6 +207,20 @@ function attachExport(exp, lib) {
     return false;
 }
 
+function _widevineModules() {
+    var names = [];
+    try {
+        Process.enumerateModules().forEach(function (m) {
+            var name = (m.name || "").toLowerCase();
+            var path = (m.path || "").toLowerCase();
+            if (name.indexOf("widevine") !== -1 || path.indexOf("widevine") !== -1) {
+                names.push(m.name || path);
+            }
+        });
+    } catch (e) { /* ignore */ }
+    return names;
+}
+
 function hookNative() {
     var hooked = 0;
     var modules = [];
@@ -231,10 +245,13 @@ function hookNative() {
     });
     // Structured result so the controller can fail fast when the HAL is a
     // stripped binary with the CDM statically linked (API 34+ APEX builds):
-    // 0 hookable exports means no native signal can ever arrive.
-    emit("native_hooks", { hooked: hooked, modules: modules });
+    // 0 hookable exports means no native signal can ever arrive. Report the
+    // known CDM libraries found *and* any modules under a Widevine path so
+    // the controller can distinguish "static/stripped CDM" from "unknown
+    // library name" (no known CDM library loaded at all).
+    var widevine_modules = _widevineModules();
     emit("log", { message: "native hooks installed on " + hooked + " functions" });
-    return { hooked: hooked, modules: modules };
+    return { hooked: hooked, modules: modules, widevine_modules: widevine_modules };
 }
 
 // --- Provisioning-time plaintext RSA key capture ---------------------------
@@ -320,9 +337,8 @@ var _staticSeen = {};
 function _scanWritableMemory() {
     var matches = 0;
     Process.enumerateRanges("rw-").forEach(function (range) {
-        // Skip huge/reserved regions; the key buffer is small and lives in
-        // normal heap/data mappings.
-        if (range.size > 64 * 1024 * 1024) return;
+        // Scan every writable range: skipping large mappings could silently
+        // hide the key in an oversized heap/area.
         try {
             // Scan the exact 2-byte DER SEQUENCE-long-form header; Frida 17's
             // memory scan pattern parser does not accept wildcards here.
@@ -341,36 +357,67 @@ function _scanWritableMemory() {
     return matches;
 }
 
+function _libcExportAddress(mod, name) {
+    try {
+        if (typeof mod.getExportByName === "function") {
+            var addr = mod.getExportByName(name);
+            if (addr !== null && !addr.isNull()) return addr;
+        }
+    } catch (e) { /* fall back to enumerateExports */ }
+    var found = null;
+    try {
+        mod.enumerateExports().forEach(function (exp) {
+            if (exp.name === name) found = exp.address;
+        });
+    } catch (e) { /* ignore */ }
+    return found;
+}
+
 function _hookLibcCopies() {
     var hooked = 0;
     var mod;
     try { mod = Process.getModuleByName("libc.so"); } catch (e) { return 0; }
-    var addresses = {};
     ["memcpy", "memmove", "__memcpy_chk", "__memmove_chk", "mempcpy"].forEach(function (name) {
+        var addr = _libcExportAddress(mod, name);
+        if (!addr) return;
         try {
-            if (typeof mod.getExportByName === "function") {
-                var addr = mod.getExportByName(name);
-                if (addr !== null && !addr.isNull()) {
-                    addresses[name] = addr;
-                    return;
-                }
-            }
-        } catch (e) { /* fall back to enumerateExports */ }
-        try {
-            mod.enumerateExports().forEach(function (exp) {
-                if (exp.name === name) addresses[name] = exp.address;
-            });
-        } catch (e) { /* ignore */ }
-    });
-    Object.keys(addresses).forEach(function (name) {
-        try {
-            Interceptor.attach(addresses[name], {
+            Interceptor.attach(addr, {
                 onEnter: function (args) {
                     try {
+                        // Bionic signature: __memcpy_chk(dst, src, count,
+                        // dst_len) -- count is args[2] for every variant here;
+                        // args[3] is only the destination capacity.
                         var n = args[2].toInt32();
-                        if (n < 600 || n > 4000) return;
+                        if (n < 600) return;
                         scanForDerKey(args[0], name + "-dst", _staticSeen);
                         scanForDerKey(args[1], name + "-src", _staticSeen);
+                    } catch (e) { /* ignore bad pointers */ }
+                }
+            });
+            hooked++;
+        } catch (e) { /* ignore */ }
+    });
+    // The plaintext device key is short-lived. If the CDM wipes or frees the
+    // buffer after using it, inspecting the buffer at the entry of memset/
+    // bzero/free catches the DER key before it is destroyed.
+    [
+        { name: "memset", sizeIndex: 2 },
+        { name: "memset_explicit", sizeIndex: 2 },
+        { name: "explicit_bzero", sizeIndex: 1 },
+        { name: "bzero", sizeIndex: 1 },
+        { name: "free", sizeIndex: -1 },
+    ].forEach(function (spec) {
+        var addr = _libcExportAddress(mod, spec.name);
+        if (!addr) return;
+        try {
+            Interceptor.attach(addr, {
+                onEnter: function (args) {
+                    try {
+                        if (spec.sizeIndex >= 0) {
+                            var n = args[spec.sizeIndex].toInt32();
+                            if (n < 600 || n > 4000) return;
+                        }
+                        scanForDerKey(args[0], spec.name + "-ptr", _staticSeen);
                     } catch (e) { /* ignore bad pointers */ }
                 }
             });
@@ -425,6 +472,64 @@ function stopStaticWatch() {
 function scanStaticMemory() {
     var matches = _scanWritableMemory();
     return { matches: matches, seen: Object.keys(_staticSeen).length };
+}
+
+
+// --- Modulus-anchored scan (recommended follow-up for static CDM) ---------
+//
+// Scanning for the 30 82 DER header yields DER-shaped false positives. Once
+// ClientIdentification has been captured (helper app writes the Java-layer
+// license request), parse the certificate's RSA public key to get its
+// modulus, then scan writable memory for that exact modulus. A PKCS#1/PKCS#8
+// private key embeds the modulus verbatim, so a match is much stronger; we
+// still require the surrounding DER SEQUENCE and let the controller validate.
+function _hexPattern(hex) {
+    var clean = String(hex || "").replace(/[^0-9a-fA-F]/g, "").toLowerCase();
+    if (!clean.length || clean.length % 2 !== 0) return null;
+    var parts = [];
+    for (var i = 0; i < clean.length; i += 2) parts.push(clean.substr(i, 2));
+    return parts.join(" ");
+}
+
+function _findDerKeyAround(addr, where) {
+    // The modulus sits a small header distance after the PKCS#1/PKCS#8
+    // SEQUENCE start; look back up to 128 bytes for that header.
+    for (var back = 0; back <= 128; back++) {
+        var p = addr.sub(back);
+        try {
+            var head = new Uint8Array(p.readByteArray(4));
+            if (head[0] === 0x30 && head[1] === 0x82) {
+                var len = (head[2] << 8 | head[3]) + 4;
+                if (len >= 600 && len <= 4000) {
+                    scanForDerKey(p, where, _staticSeen);
+                    return true;
+                }
+            }
+        } catch (e) {
+            break; // walked before the start of the mapping
+        }
+    }
+    return false;
+}
+
+function scanForModulus(hex) {
+    var pattern = _hexPattern(hex);
+    if (!pattern) return { matches: 0, emitted: 0, error: "invalid modulus hex" };
+    var before = Object.keys(_staticSeen).length;
+    var matches = 0;
+    Process.enumerateRanges("rw-").forEach(function (range) {
+        try {
+            var found = Memory.scanSync(range.base, range.size, pattern);
+            found.forEach(function (m) {
+                matches++;
+                try { _findDerKeyAround(m.address, "modulus-scan"); } catch (e) { /* ignore */ }
+            });
+        } catch (e) { /* unreadable/unmapped range */ }
+    });
+    return {
+        matches: matches,
+        emitted: Object.keys(_staticSeen).length - before,
+    };
 }
 
 // --- Java hooks ------------------------------------------------------------
@@ -743,4 +848,5 @@ rpc.exports = {
     startStaticWatch: startStaticWatch,
     stopStaticWatch: stopStaticWatch,
     scanStaticMemory: scanStaticMemory,
+    scanForModulus: scanForModulus,
 };

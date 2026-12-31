@@ -94,7 +94,7 @@ def _with_offline_retry(dev, fn):
         return fn()
 
 
-def _server_running(dev) -> bool:
+def server_running(dev) -> bool:
     from wvdump.adb import shell_checked
     return "frida-server" in shell_checked(dev, "ps -A")
 
@@ -110,7 +110,7 @@ def _start_server(dev, remote: str) -> None:
         # dies instantly. shell_v2 does not; use it when available.
         try:
             result = shell2(cmd, v2=True)
-        except (AdbError, OSError) as exc:
+        except (AdbError, ConnectionError, TimeoutError) as exc:
             raise DeviceOfflineError(
                 f"device {dev.serial} went offline: {exc}"
             ) from exc
@@ -129,7 +129,7 @@ def ensure_frida_server(dev, version: str = "17.17.0") -> None:
     _with_offline_retry(dev, lambda: ensure_root(dev))
     abi = _with_offline_retry(dev, lambda: device_abi(dev))
     try:
-        if _server_running(dev):
+        if server_running(dev):
             return
     except DeviceError as exc:
         if not _is_offline(exc):
@@ -140,7 +140,7 @@ def ensure_frida_server(dev, version: str = "17.17.0") -> None:
         )
         _wait_for_device(dev)
         try:
-            if _server_running(dev):
+            if server_running(dev):
                 return
         except DeviceError:
             pass
@@ -149,12 +149,33 @@ def ensure_frida_server(dev, version: str = "17.17.0") -> None:
     _with_offline_retry(dev, lambda: shell_checked(dev, f"chmod 755 {_REMOTE}"))
 
     poll_seconds = _START_POLL_SECONDS
-    for _attempt in range(_START_ATTEMPTS):
+    for attempt in range(_START_ATTEMPTS):
+        if attempt > 0:
+            # The previous attempt may have broken out of its poll after a
+            # transient offline blip. If frida-server survived it, reuse it
+            # instead of spawning a second instance that cannot bind.
+            try:
+                if server_running(dev):
+                    return
+            except DeviceError as exc:
+                if not _is_offline(exc):
+                    raise
+                print(
+                    f"[wvdump] {exc}; waiting for the device to come back "
+                    "online...",
+                    flush=True,
+                )
+                _wait_for_device(dev)
+                try:
+                    if server_running(dev):
+                        return
+                except DeviceError:
+                    pass
         _with_offline_retry(dev, lambda: _start_server(dev, _REMOTE))
         for second in range(1, poll_seconds + 1):
             time.sleep(1.0)
             try:
-                running = _server_running(dev)
+                running = server_running(dev)
             except DeviceError as exc:
                 if not _is_offline(exc):
                     raise
@@ -167,9 +188,9 @@ def ensure_frida_server(dev, version: str = "17.17.0") -> None:
                 # A device that went offline usually took frida-server with
                 # it. Reuse it if it survived, otherwise restart on retry.
                 try:
-                    if _server_running(dev):
+                    if server_running(dev):
                         time.sleep(_SURVIVE_SECONDS)
-                        if _server_running(dev):
+                        if server_running(dev):
                             return
                 except DeviceError:
                     pass
@@ -180,7 +201,7 @@ def ensure_frida_server(dev, version: str = "17.17.0") -> None:
                 # not actually serving.
                 time.sleep(_SURVIVE_SECONDS)
                 try:
-                    if _server_running(dev):
+                    if server_running(dev):
                         return
                 except DeviceError as exc:
                     if not _is_offline(exc):

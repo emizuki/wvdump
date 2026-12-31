@@ -6,7 +6,7 @@ import pytest
 from pywidevine.license_protocol_pb2 import ClientIdentification
 
 from wvdump import adb, cli, fridaserver, pipeline
-from wvdump.errors import DeviceError, UnsupportedCdm
+from wvdump.errors import DeviceError, DeviceOfflineError, UnsupportedCdm
 from wvdump.models import ContentKey, CaptureTemplate
 
 def test_run_keys_writes_keys_json(tmp_path, monkeypatch):
@@ -78,7 +78,9 @@ class _FakeHookCountSession:
 
 
 def test_run_device_fails_fast_when_no_cdm_exports_are_hookable(tmp_path, monkeypatch):
-    session = _FakeHookCountSession(None, native=[{"hooked": 0, "modules": []}])
+    session = _FakeHookCountSession(
+        None, native=[{"hooked": 0, "modules": ["libwvhidl.so"]}]
+    )
     monkeypatch.setattr(pipeline, "WidevineSession", lambda *a, **kw: session)
 
     with pytest.raises(UnsupportedCdm) as excinfo:
@@ -89,19 +91,58 @@ def test_run_device_fails_fast_when_no_cdm_exports_are_hookable(tmp_path, monkey
     assert not session.ran
 
 
-def test_run_device_reprovision_fails_fast_when_key_sniff_has_no_exports(
-    tmp_path, monkeypatch
+def test_run_device_no_known_cdm_library_uses_distinct_message(tmp_path, monkeypatch):
+    session = _FakeHookCountSession(None, native=[{"hooked": 0, "modules": []}])
+    monkeypatch.setattr(pipeline, "WidevineSession", lambda *a, **kw: session)
+
+    with pytest.raises(UnsupportedCdm) as excinfo:
+        pipeline.run_device(_FakeDevice(), str(tmp_path), timeout=30)
+
+    message = str(excinfo.value)
+    assert "no known Widevine CDM library" in message
+    assert "statically links the CDM" not in message
+    assert not session.ran
+
+
+def test_run_device_static_cdm_detected_from_widevine_apex_path(tmp_path, monkeypatch):
+    session = _FakeHookCountSession(
+        None,
+        native=[
+            {
+                "hooked": 0,
+                "modules": [],
+                "widevine_modules": ["libcrypto.so"],
+            }
+        ],
+    )
+    monkeypatch.setattr(pipeline, "WidevineSession", lambda *a, **kw: session)
+
+    with pytest.raises(UnsupportedCdm) as excinfo:
+        pipeline.run_device(_FakeDevice(), str(tmp_path), timeout=30)
+
+    assert "statically links the CDM" in str(excinfo.value)
+    assert not session.ran
+
+
+def test_run_device_reprovision_continues_when_key_sniff_has_no_exports(
+    tmp_path, monkeypatch, capsys
 ):
     session = _FakeHookCountSession(
-        None, native=[{"hooked": 7}], provisioning=[{"hooked": 0}]
+        None,
+        native=[{"hooked": 7, "modules": ["libwvhidl.so"]}],
+        provisioning=[{"hooked": 0}],
     )
     monkeypatch.setattr(pipeline, "WidevineSession", lambda *a, **kw: session)
     monkeypatch.setattr(adb, "reprovision_widevine", lambda dev: ["vendor.drm-widevine-hal-1-1"])
+    monkeypatch.setattr(fridaserver, "server_running", lambda dev: True)
 
-    with pytest.raises(UnsupportedCdm):
-        pipeline.run_device(_FakeDevice(), str(tmp_path), timeout=30, reprovision=True)
+    result = pipeline.run_device(
+        _FakeDevice(), str(tmp_path), timeout=0.05, reprovision=True
+    )
 
-    assert not session.ran
+    assert result == str(tmp_path)
+    assert session.ran
+    assert "provisioning key sniff found no hookable exports" in capsys.readouterr().out
 
 
 def test_cmd_device_returns_1_when_static_cdm_is_unsupported(monkeypatch, capsys):
@@ -159,8 +200,59 @@ def test_hooks_all_zero_only_when_every_process_reported_zero():
     assert pipeline._hooks_all_zero([{"hooked": 0}])
     assert pipeline._hooks_all_zero([{"hooked": 0}, {"hooked": 0}])
     assert not pipeline._hooks_all_zero([{"hooked": 0}, {"hooked": 2}])
+    assert not pipeline._hooks_all_zero([{"hooked": 0}, None])
     assert not pipeline._hooks_all_zero(None)
     assert not pipeline._hooks_all_zero([])
+
+
+def test_run_session_with_recovery_restarts_frida_after_offline(monkeypatch):
+    clock = {"t": 0.0}
+    sessions = []
+    state = {"done": False}
+
+    class FakeSession:
+        def __init__(self, index):
+            self.index = index
+            self.runs = 0
+
+        def run(self, timeout=None, until=None):
+            self.runs += 1
+            clock["t"] += timeout
+            if self.index == 2:
+                state["done"] = True
+
+    def make_session():
+        session = FakeSession(len(sessions) + 1)
+        sessions.append(session)
+        return session
+
+    calls = {"server": 0, "ensure": 0}
+
+    def fake_server_running(dev):
+        calls["server"] += 1
+        if calls["server"] == 1:
+            raise DeviceOfflineError("device emulator-5554 went offline: closed")
+        return False
+
+    def fake_ensure(dev):
+        calls["ensure"] += 1
+
+    monkeypatch.setattr(fridaserver, "server_running", fake_server_running)
+    monkeypatch.setattr(fridaserver, "ensure_frida_server", fake_ensure)
+
+    result = pipeline._run_session_with_recovery(
+        _FakeDevice(),
+        make_session,
+        timeout=5.0,
+        until=lambda: state["done"],
+        poll_seconds=1.0,
+        clock=lambda: clock["t"],
+    )
+
+    assert result is sessions[-1]
+    assert len(sessions) == 2
+    assert calls["ensure"] == 1
+    assert state["done"]
 
 
 def test_run_device_falls_back_when_wvd_build_fails(tmp_path, monkeypatch):

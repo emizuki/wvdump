@@ -40,6 +40,22 @@ def test_push_checked_wraps_socket_errors_too():
         raise AssertionError("expected DeviceError")
 
 
+def test_push_checked_does_not_wrap_unrelated_oserror():
+    class BadLocal:
+        serial = "emulator-5554"
+        class _Sync:
+            def push(self, local, remote):
+                raise FileNotFoundError(2, "No such file or directory")
+        sync = _Sync()
+
+    try:
+        adb.push_checked(BadLocal(), "local", "remote")
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("expected the original FileNotFoundError to propagate")
+
+
 def test_push_checked_wraps_adb_error():
     class Offline:
         serial = "emulator-5554"

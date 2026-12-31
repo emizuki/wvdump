@@ -9,16 +9,23 @@ from __future__ import annotations
 import json
 import queue
 import threading
+import time
 from base64 import b64decode
 from pathlib import Path
 
 import frida
 from google.protobuf.message import DecodeError
 
+from wvdump import fridaserver
 from wvdump.agent import AGENT_SOURCE
 from wvdump.capture import CaptureCollector, save_capture
 from wvdump.device import extract_client_id, save_wvd
-from wvdump.errors import FridaError, IncompleteIdentity, UnsupportedCdm
+from wvdump.errors import (
+    DeviceOfflineError,
+    FridaError,
+    IncompleteIdentity,
+    UnsupportedCdm,
+)
 from wvdump.keybox import parse_keybox
 from wvdump.keys import fetch_keys
 from wvdump.models import CaptureTemplate, ContentKey, DeviceIdentity
@@ -40,19 +47,56 @@ def _hooks_all_zero(results) -> bool:
         return False
     counts = []
     for result in results:
-        if isinstance(result, dict) and "hooked" in result:
-            try:
-                counts.append(int(result["hooked"]))
-            except (TypeError, ValueError):
-                return False
+        if not isinstance(result, dict) or "hooked" not in result:
+            return False
+        try:
+            counts.append(int(result["hooked"]))
+        except (TypeError, ValueError):
+            return False
     return bool(counts) and all(count == 0 for count in counts)
+
+
+def _hook_result_modules(results) -> list[str]:
+    """Known CDM libraries (and Widevine APEX-path modules) reported loaded."""
+    if isinstance(results, dict):
+        results = [results]
+    names: list[str] = []
+    if not results:
+        return names
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        for key in ("modules", "widevine_modules"):
+            values = result.get(key)
+            if isinstance(values, (list, tuple)):
+                names.extend(v for v in values if isinstance(v, str))
+    return names
 
 
 _CDM_STATIC_MSG = (
     "CDM exports not found -- this build statically links the CDM; "
     "extraction is not possible. The Widevine HAL exposes no hookable "
-    "OEMCrypto exports (expected on Android 11+/API 34 APEX builds)."
+    "OEMCrypto exports (expected on API 34+ APEX builds)."
 )
+_CDM_NO_LIB_MSG = (
+    "CDM library not found -- no known Widevine CDM library was found in "
+    "the attached DRM process(es) (looked for libwvhidl.so, "
+    "libwvdrmengine.so, liboemcrypto.so, libmediadrm.so); the CDM may use "
+    "a different library name and cannot be hooked without adding it."
+)
+
+
+def _unsupported_cdm_error(results) -> UnsupportedCdm:
+    """Build the most accurate error for zero hookable exports.
+
+    A known CDM library (or a module under the Widevine APEX path) being
+    loaded while exposing zero hookable exports means a stripped/static CDM.
+    Zero loaded CDM libraries means we do not recognise this build's library
+    name; saying "statically links the CDM" there would be wrong.
+    """
+    if _hook_result_modules(results):
+        return UnsupportedCdm(_CDM_STATIC_MSG)
+    return UnsupportedCdm(_CDM_NO_LIB_MSG)
 
 
 def run_keys_from_template(wvd_path: str, template: CaptureTemplate, out_path: str) -> list[ContentKey]:
@@ -95,12 +139,14 @@ def run_device(dev, out_dir: str, timeout: float = 10.0, reprovision: bool = Fal
     non-importable RSA key -- the documented keybox-only case), and that is
     an expected outcome, not a bug. The exception is a structurally
     unsupported CDM: when every attached HAL process reports zero hookable
-    native exports (the stripped API 34+ / static-CDM case), it raises
-    UnsupportedCdm so the CLI can fail fast with a clear error instead of
-    waiting out the timeout. On success, returns the `device.wvd` path.
-    Otherwise, it saves whatever raw buffers were captured (and a parsed
-    `keybox.json` if a full keybox arrived) under `out_dir`, logs an
-    actionable message, and returns `out_dir` itself.
+    native exports, it raises UnsupportedCdm so the CLI can fail fast with a
+    clear error instead of waiting out the timeout (with distinct messages
+    for a stripped/static CDM vs. no recognised CDM library). If only the
+    provisioning sniff finds no exports while hookNative did, the run
+    continues with the normal fallback. On success, returns the
+    `device.wvd` path. Otherwise, it saves whatever raw buffers were
+    captured (and a parsed `keybox.json` if a full keybox arrived) under
+    `out_dir`, logs an actionable message, and returns `out_dir` itself.
     """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -141,18 +187,31 @@ def run_device(dev, out_dir: str, timeout: float = 10.0, reprovision: bool = Fal
     def on_log(payload, data):
         print(f"[agent] {payload.get('message', '')}")
 
-    session = WidevineSession(AGENT_SOURCE, device_name=dev.serial)
-    session.on("device_client_id", on_client_id)
-    session.on("device_rsa_key", on_rsa_key)
-    session.on("keybox", on_keybox)
-    session.on("log", on_log)
-    hook_results = session.attach_all(invoke="hookNative")
-    if _hooks_all_zero(hook_results):
-        raise UnsupportedCdm(_CDM_STATIC_MSG)
+    def make_session():
+        session = WidevineSession(AGENT_SOURCE, device_name=dev.serial)
+        session.on("device_client_id", on_client_id)
+        session.on("device_rsa_key", on_rsa_key)
+        session.on("keybox", on_keybox)
+        session.on("log", on_log)
+        hook_results = session.attach_all(invoke="hookNative")
+        if _hooks_all_zero(hook_results):
+            raise _unsupported_cdm_error(hook_results)
+        if reprovision:
+            prov_results = session.invoke("hookProvisioningKey")
+            if _hooks_all_zero(prov_results):
+                # hookNative installed real hooks, so this is not a static
+                # CDM; the build just has no obfuscated provisioning exports
+                # to sniff. Continue to the graceful fallback instead of
+                # aborting with a misleading "extraction is not possible".
+                print(
+                    "[wvdump] provisioning key sniff found no hookable "
+                    "exports; continuing with native hooks only (plaintext "
+                    "key capture may be unavailable).",
+                    flush=True,
+                )
+        return session
+
     if reprovision:
-        prov_results = session.invoke("hookProvisioningKey")
-        if _hooks_all_zero(prov_results):
-            raise UnsupportedCdm(_CDM_STATIC_MSG)
         # Only the plaintext key yields a usable .wvd, so wait for that
         # specifically rather than stopping at the wrapped key.
         done = lambda: state["client_id"] and state["rsa_key"] and state["rsa_plaintext"]
@@ -162,7 +221,7 @@ def run_device(dev, out_dir: str, timeout: float = 10.0, reprovision: bool = Fal
         # there is no point waiting out the whole timeout for a .wvd that
         # will never come.
         done = lambda: (state["client_id"] and state["rsa_key"]) or state["keybox"]
-    session.run(timeout=timeout, until=done)
+    _run_session_with_recovery(dev, make_session, timeout, done)
 
     if state["client_id"] is not None:
         # Saved unconditionally for debugging, even if extraction/build below fails.
@@ -210,6 +269,53 @@ def run_device(dev, out_dir: str, timeout: float = 10.0, reprovision: bool = Fal
         f"Saved raw artifacts to {out}/. See README 'Limitations'."
     )
     return str(out)
+
+
+def _run_session_with_recovery(
+    dev,
+    make_session,
+    timeout: float,
+    until,
+    *,
+    poll_seconds: float = 2.0,
+    clock=time.monotonic,
+):
+    """Pump the Frida session until `until()` or `timeout`, recovering if
+    the device/frida-server disappears mid-capture.
+
+    A transient adb offline blip kills frida-server (issue #3 finding 4).
+    Recovering only before capture starts still leaves the whole capture
+    window silent. Poll liveness in short chunks; if the server is gone,
+    wait/restart it and re-attach via `make_session()` while preserving the
+    caller's captured state and the remaining timeout.
+    """
+    deadline = clock() + timeout
+    session = make_session()
+    while not until():
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        session.run(timeout=min(poll_seconds, remaining), until=until)
+        if until() or clock() >= deadline:
+            break
+        try:
+            alive = fridaserver.server_running(dev)
+        except DeviceOfflineError as exc:
+            print(f"[wvdump] {exc}; recovering...", flush=True)
+            alive = False
+        if not alive:
+            print(
+                "[wvdump] frida-server stopped during capture; waiting/"
+                "restarting and re-attaching...",
+                flush=True,
+            )
+            fridaserver.ensure_frida_server(dev)
+            session = make_session()
+            print(
+                "[wvdump] re-attached to Widevine HAL; continuing capture",
+                flush=True,
+            )
+    return session
 
 
 def run_capture(dev, package: str, out_path: str, timeout: float = 15.0) -> CaptureTemplate | None:

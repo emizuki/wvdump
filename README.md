@@ -166,11 +166,18 @@ how it was matched: `body` (POST bytes carry the MediaDrm challenge) >
 `length` (Content-Length equals the challenge's raw or base64 size) > `url`
 (license-looking URL while a challenge is pending). `capture` (single) only
 stops early on `body`/`length` matches; a `url`-only match is reported with a
-warning. `frida-server` startup is hardened: `nohup` launch, a 90 s poll with
-progress every 10 s, a 3 s survival check and one retry. Transient
-`device offline` transport errors are waited out and the server is re-checked
-(and restarted if the offline transition killed it), with terminal transport
-errors reported as a clean `DeviceError`.
+warning. `frida-server` startup is hardened: `nohup` launch via adb
+`shell_v2` (legacy `shell:` killed the background child when the connection
+closed), a 90 s poll with progress every 10 s, a 3 s survival check and one
+retry. Transient `device offline` transport errors are waited out and the
+server is re-checked and reused if it survived (no duplicate launch), or
+restarted if the offline transition killed it. During the `device` capture
+window liveness is also checked every ~2 s: if `frida-server` disappears
+mid-capture it is restarted and the HAL hooks are re-attached while keeping
+captured state and the remaining timeout (live-tested by killing
+`frida-server` during `--reprovision`, then triggering the relay; the run
+still wrote a valid `.wvd`). Terminal transport errors are reported as a
+clean `DeviceError`.
 
 ### `keys`
 
@@ -368,22 +375,53 @@ drm.provideProvisionResponse(body.toByteArray());
 APEX and the CDM is statically linked into that stripped binary — there is no
 `libwvhidl.so` and no exported OEMCrypto symbols. The agent reports
 `{"hooked": 0}` from `hookNative` / `hookProvisioningKey` and `wvdump` now
-fails fast (stderr error, exit code 1) with `CDM exports not found -- this
-build statically links the CDM; extraction is not possible` instead of waiting
-out the timeout. Provisioning itself still works via the relay above, but
-native capture is not possible on such builds.
+fails fast (stderr error, exit code 1) instead of waiting out the timeout.
+The error distinguishes a stripped/static CDM (a known CDM library or a
+Widevine APEX-path module was loaded, but zero exports were hookable):
+
+```
+CDM exports not found -- this build statically links the CDM; extraction is
+not possible. The Widevine HAL exposes no hookable OEMCrypto exports
+(expected on API 34+ APEX builds).
+```
+
+from a build whose CDM library simply has an unrecognised name (none of
+`libwvhidl.so`, `libwvdrmengine.so`, `liboemcrypto.so`, `libmediadrm.so` is
+loaded):
+
+```
+CDM library not found -- no known Widevine CDM library was found in the
+attached DRM process(es) ... the CDM may use a different library name and
+cannot be hooked without adding it.
+```
+
+If `hookNative` hooks real exports but `hookProvisioningKey` finds no
+obfuscated provisioning exports during `--reprovision`, the run no longer
+aborts with a misleading "static CDM" message; it warns and continues to the
+normal graceful fallback. Provisioning itself still works via the relay above.
 
 The option-2 prototype (`tools/prototype_static_cdm.py` + the agent's
-`startStaticWatch`/`scanStaticMemory` RPCs) was tested live on a fresh API 34
-`google_apis/arm64-v8a` AVD. Capturing `ClientIdentification` from the Java
-`MediaDrm.getKeyRequest().getData()` works on API 34 (2889-byte license
-request -> 2428-byte client id, 2048-bit certificate key). However, symbol-free
-libc `memcpy`/`memmove` hooks plus writable-memory scans (20–250 ms interval)
-produced only false-positive DER sequences (public keys / non-RSA ASN.1), no
-matching private key; the same scan does recover the matching key on API 28.
-Static API 34 capture therefore still needs binary reverse engineering
-(per-build offset/signature hooks) or an older emulator image with
-`libwvhidl.so`; the prototype is kept as the measurement harness.
+`startStaticWatch` / `scanStaticMemory` / `scanForModulus` RPCs) was tested
+live on fresh API 28 and API 34 `google_apis/arm64-v8a` AVDs. Capturing
+`ClientIdentification` from the Java `MediaDrm.getKeyRequest().getData()`
+works on API 34 (2889-byte license request -> 2428-byte client id, 2048-bit
+certificate key). The symbol-free watch arms libc `memcpy`/`memmove`/
+`mempcpy`/`__memcpy_chk`/`__memmove_chk` hooks, writable-memory scans for DER
+`30 82` headers, and entry hooks on `memset` / `memset_explicit` /
+`explicit_bzero` / `bzero` / `free`. On API 28 the memory scan alone recovers
+the matching key; on API 34 the copy/scan path alone was racy because the
+plaintext key buffer is short-lived and copies are often inlined, but the
+`memset`/`free` entry hooks catch the DER key just before the CDM wipes/frees
+it. Live API 34 arm64 results: 5/5 consecutive runs plus cleanup reruns wrote
+a valid ~3.6 KB `device.wvd` whose private key has `has_private=True` and
+matches the certificate modulus (`pywidevine.Device.loads` verified). The
+modulus-anchored scan (`scanForModulus`) found 13–15 copies of the certificate
+modulus in writable memory but emitted 0 DER candidates around them (those
+matches are public-key/certificate copies, not the private key), so it is
+kept as a diagnostic. Tested on API 28/34 arm64 only — the issue's original
+API 26/34 `x86_64` images were not re-run — and the production `device`
+pipeline still fails fast on static CDM rather than running this prototype
+watch; wiring the hooks into `run_device` is a follow-up.
 
 **`capture` and Frida 17's Java bridge.** Frida 17 no longer exposes the
 `Java` bridge in a plain agent script's global scope. This is handled by

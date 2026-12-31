@@ -44,7 +44,7 @@ def test_start_command_uses_sh_nohup(monkeypatch):
     fake = _ShellFake(iter(["uid=0\n", "arm64-v8a\n"]))   # root, abi
     fake._sync = _ShellFake._Sync(fake)
     fake.sync = fake._sync
-    monkeypatch.setattr(fridaserver, "_server_running", lambda dev: True)
+    monkeypatch.setattr(fridaserver, "server_running", lambda dev: True)
     fridaserver.ensure_frida_server(fake)
     # first shell call was id (root check), then getprop; server already
     # running -> no launch needed
@@ -83,12 +83,40 @@ def test_ensure_frida_server_retries_when_server_dies(monkeypatch):
     fake = _ShellFake(iter(["uid=0\n", "arm64-v8a\n"]))
     fake._sync = _ShellFake._Sync(fake)
     fake.sync = fake._sync
-    running_states = iter([False, True, False, True, True])  # poll responses
-    monkeypatch.setattr(fridaserver, "_server_running", lambda dev: next(running_states))
+    # initial check, poll running, survive-check died, retry-top still dead,
+    # poll running, survive-check running
+    running_states = iter([False, True, False, False, True, True])
+    monkeypatch.setattr(fridaserver, "server_running", lambda dev: next(running_states))
     monkeypatch.setattr(fridaserver.time, "sleep", lambda s: None)
     fridaserver.ensure_frida_server(fake)
     launches = [c for c in fake.calls if "nohup" in c]
     assert len(launches) == 2
+
+
+def test_ensure_frida_server_does_not_relaunch_if_server_survives_offline(
+    monkeypatch,
+):
+    monkeypatch.setattr(fridaserver, "_download", lambda *a: "local-bin")
+    fake = _ShellFake(iter(["uid=0\n", "arm64-v8a\n"]))
+    fake._sync = _ShellFake._Sync(fake)
+    fake.sync = fake._sync
+    calls = {"n": 0}
+
+    def flaky_running(dev):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False                        # initial "not running" check
+        if calls["n"] == 2:
+            raise DeviceOfflineError("device emulator-5554 went offline: closed")
+        return True                             # survived the offline blip
+
+    monkeypatch.setattr(fridaserver, "server_running", flaky_running)
+    monkeypatch.setattr(fridaserver.time, "sleep", lambda s: None)
+
+    fridaserver.ensure_frida_server(fake)
+
+    launches = [c for c in fake.calls if "nohup" in c]
+    assert len(launches) == 1
 
 
 def test_ensure_frida_server_polls_past_old_30s_window(monkeypatch, capsys):
@@ -99,7 +127,7 @@ def test_ensure_frida_server_polls_past_old_30s_window(monkeypatch, capsys):
     # The old two-attempt 30 s poll could only probe 60 times before giving
     # up. A cold emulator slow enough to need probe 71 must now succeed.
     states = iter([False] * 70 + [True, True])
-    monkeypatch.setattr(fridaserver, "_server_running", lambda dev: next(states))
+    monkeypatch.setattr(fridaserver, "server_running", lambda dev: next(states))
     sleeps = []
     monkeypatch.setattr(fridaserver.time, "sleep", lambda s: sleeps.append(s))
 
@@ -123,11 +151,11 @@ def test_ensure_frida_server_waits_out_offline_and_restarts(monkeypatch, capsys)
             return False                        # initial "not running" check
         if calls["n"] == 2:
             raise DeviceOfflineError("device emulator-5554 went offline: closed")
-        if calls["n"] == 3:
-            return False                        # server died with the offline blip
+        if calls["n"] in (3, 4):
+            return False                        # server died; still dead at retry top
         return True                             # restarted server + survival check
 
-    monkeypatch.setattr(fridaserver, "_server_running", flaky_running)
+    monkeypatch.setattr(fridaserver, "server_running", flaky_running)
     monkeypatch.setattr(fridaserver.time, "sleep", lambda s: None)
 
     fridaserver.ensure_frida_server(fake)
@@ -145,7 +173,7 @@ def test_server_running_raises_device_error_when_offline():
             from adbutils.errors import AdbError
             raise AdbError("device offline")
     try:
-        fridaserver._server_running(Offline())
+        fridaserver.server_running(Offline())
     except DeviceError as exc:
         assert "went offline" in str(exc)
     else:
