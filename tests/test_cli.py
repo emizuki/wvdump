@@ -339,6 +339,83 @@ def test_run_session_with_recovery_stops_gracefully_when_reattach_fails(
     assert clock["t"] < 10.0
 
 
+def test_run_session_with_recovery_stops_gracefully_when_restart_fails(
+    monkeypatch, capsys
+):
+    clock = {"t": 0.0}
+    sessions = []
+
+    class FakeSession:
+        def run(self, timeout=None, until=None):
+            clock["t"] += timeout
+
+        def close(self):
+            pass
+
+    def make_session():
+        session = FakeSession()
+        sessions.append(session)
+        return session
+
+    def fail_restart(dev):
+        raise pipeline.FridaError("frida-server did not start within 90s")
+
+    monkeypatch.setattr(fridaserver, "server_running", lambda dev: False)
+    monkeypatch.setattr(fridaserver, "ensure_frida_server", fail_restart)
+
+    result = pipeline._run_session_with_recovery(
+        _FakeDevice(),
+        make_session,
+        timeout=10.0,
+        until=lambda: False,
+        poll_seconds=1.0,
+        clock=lambda: clock["t"],
+    )
+
+    assert result is sessions[0]
+    assert "re-attach failed" in capsys.readouterr().out
+    assert clock["t"] < 10.0
+
+
+def test_run_session_with_recovery_stops_gracefully_when_static_cdm_detected(
+    monkeypatch, capsys
+):
+    clock = {"t": 0.0}
+    sessions = []
+    calls = {"make": 0}
+
+    class FakeSession:
+        def run(self, timeout=None, until=None):
+            clock["t"] += timeout
+
+        def close(self):
+            pass
+
+    def make_session():
+        calls["make"] += 1
+        if calls["make"] > 1:
+            raise UnsupportedCdm("CDM exports not found -- static CDM")
+        session = FakeSession()
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(fridaserver, "server_running", lambda dev: False)
+    monkeypatch.setattr(fridaserver, "ensure_frida_server", lambda dev: None)
+
+    result = pipeline._run_session_with_recovery(
+        _FakeDevice(),
+        make_session,
+        timeout=10.0,
+        until=lambda: False,
+        poll_seconds=1.0,
+        clock=lambda: clock["t"],
+    )
+
+    assert result is sessions[0]
+    assert "re-attach failed" in capsys.readouterr().out
+    assert clock["t"] < 10.0
+
+
 def test_run_device_falls_back_when_wvd_build_fails(tmp_path, monkeypatch):
     """Reproduces the live-integration finding: a captured RSA key that is
     wrapped/non-importable makes save_wvd raise ValueError (pywidevine's
@@ -375,6 +452,9 @@ class _FakeNeverReadySession:
         pass
 
     def run(self, timeout=None, until=None):
+        pass
+
+    def close(self):
         pass
 
 

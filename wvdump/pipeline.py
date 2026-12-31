@@ -24,8 +24,8 @@ from wvdump.errors import (
     DeviceOfflineError,
     FridaError,
     IncompleteIdentity,
-    NoWidevineProcess,
     UnsupportedCdm,
+    WvdumpError,
 )
 from wvdump.keybox import parse_keybox
 from wvdump.keys import fetch_keys
@@ -311,15 +311,17 @@ def _run_session_with_recovery(
                 flush=True,
             )
             session.close()
-            fridaserver.ensure_frida_server(dev)
             try:
+                fridaserver.ensure_frida_server(dev)
                 session = make_session()
             except (
-                NoWidevineProcess,
+                WvdumpError,
                 frida.RPCException,
                 frida.InvalidOperationError,
                 frida.ProcessNotFoundError,
-                FridaError,
+                frida.TransportError,
+                frida.ServerNotRunningError,
+                frida.TimedOutError,
             ) as exc:
                 print(
                     f"[wvdump] re-attach failed: {exc}; stopping capture "

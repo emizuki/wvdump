@@ -329,8 +329,9 @@ function hookProvisioningKey() {
 //   1. hooking libc memcpy/memmove during the provisioning window and
 //      checking 600..4000-byte buffers for a DER SEQUENCE, and
 //   2. periodically scanning writable memory for the same DER pattern.
-// Both feed scanForDerKey(), which emits a normal plaintext device_rsa_key
-// message; the controller validates candidates with RSA.import_key().
+// Both feed scanForDerKey(), which emits device_rsa_key with plaintext:false
+// for watch candidates (the controller validates them against the
+// certificate; the native provisioning sniff passes plaintext:true).
 var _staticWatchTimer = null;
 var _staticSeen = {};
 

@@ -17,6 +17,9 @@ class _FakeStreamSession:
     def attach_app(self, package, invoke=None):
         pass
 
+    def close(self):
+        pass
+
     def run(self, timeout=None, until=None):
         if self._emitted:
             return
