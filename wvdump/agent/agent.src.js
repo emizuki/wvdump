@@ -272,7 +272,7 @@ function hookNative() {
 // the cached credentials and restarts the HAL first). It is separate from
 // hookNative because sniffing every function's args is only worthwhile during
 // that one provisioning event.
-function scanForDerKey(p, where, seen) {
+function scanForDerKey(p, where, seen, plaintext) {
     if (p.isNull()) return;
     var head;
     try { head = new Uint8Array(p.readByteArray(4)); } catch (e) { return; }
@@ -285,8 +285,8 @@ function scanForDerKey(p, where, seen) {
     seen[key] = true;
     var bytes;
     try { bytes = p.readByteArray(length); } catch (e) { return; }
-    emit("device_rsa_key", { data: bytesToBase64(bytes), plaintext: true });
-    emit("log", { message: "captured plaintext RSA key at " + where + " len=" + length });
+    emit("device_rsa_key", { data: bytesToBase64(bytes), plaintext: plaintext === true });
+    emit("log", { message: "captured RSA key candidate at " + where + " len=" + length });
 }
 
 function hookProvisioningKey() {
@@ -309,7 +309,7 @@ function hookProvisioningKey() {
             Interceptor.attach(exp.address, {
                 onEnter: function (args) {
                     for (var i = 0; i < 8; i++) {
-                        try { scanForDerKey(args[i], name + "#arg" + i, seen); } catch (e) { /* ignore */ }
+                        try { scanForDerKey(args[i], name + "#arg" + i, seen, true); } catch (e) { /* ignore */ }
                     }
                 }
             });
@@ -348,7 +348,7 @@ function _scanWritableMemory() {
                     var head = new Uint8Array(m.address.readByteArray(4));
                     var len = (head[2] << 8 | head[3]) + 4;
                     if (len < 600 || len > 4000) return;
-                    scanForDerKey(m.address, "mem-scan", _staticSeen);
+                    scanForDerKey(m.address, "mem-scan", _staticSeen, false);
                     matches++;
                 } catch (e) { /* mapping changed under us */ }
             });
@@ -389,8 +389,8 @@ function _hookLibcCopies() {
                         // args[3] is only the destination capacity.
                         var n = args[2].toInt32();
                         if (n < 600) return;
-                        scanForDerKey(args[0], name + "-dst", _staticSeen);
-                        scanForDerKey(args[1], name + "-src", _staticSeen);
+                        scanForDerKey(args[0], name + "-dst", _staticSeen, false);
+                        scanForDerKey(args[1], name + "-src", _staticSeen, false);
                     } catch (e) { /* ignore bad pointers */ }
                 }
             });
@@ -417,7 +417,7 @@ function _hookLibcCopies() {
                             var n = args[spec.sizeIndex].toInt32();
                             if (n < 600 || n > 4000) return;
                         }
-                        scanForDerKey(args[0], spec.name + "-ptr", _staticSeen);
+                        scanForDerKey(args[0], spec.name + "-ptr", _staticSeen, false);
                     } catch (e) { /* ignore bad pointers */ }
                 }
             });
@@ -455,7 +455,7 @@ function startStaticWatch(intervalMs) {
         try { _scanWritableMemory(); } catch (e) { /* ignore */ }
     }, ms);
     emit("log", {
-        message: "static watch installed: libc copy hooks=" + copies +
+        message: "static watch installed: libc lifetime hooks=" + copies +
                  " scan interval=" + ms + "ms"
     });
     return { copies: copies, intervalMs: ms, skipped: false };
@@ -500,8 +500,10 @@ function _findDerKeyAround(addr, where) {
             var head = new Uint8Array(p.readByteArray(4));
             if (head[0] === 0x30 && head[1] === 0x82) {
                 var len = (head[2] << 8 | head[3]) + 4;
+                // 600-byte floor filters ~294-byte SPKI certificate copies
+                // that also contain the modulus; private keys are ~1.2 KB.
                 if (len >= 600 && len <= 4000) {
-                    scanForDerKey(p, where, _staticSeen);
+                    scanForDerKey(p, where, _staticSeen, false);
                     return true;
                 }
             }

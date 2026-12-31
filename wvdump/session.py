@@ -39,6 +39,7 @@ class WidevineSession:
         self._device = frida.get_usb_device() if device_name is None else frida.get_device(device_name)
         self._router = MessageRouter()
         self._scripts = []
+        self._frida_sessions = []
 
     def on(self, kind: str, handler: Callable) -> None:
         self._router.register(kind, handler)
@@ -51,6 +52,7 @@ class WidevineSession:
         script.on("message", lambda m, d: self._router.dispatch(m, d))
         script.load()
         self._scripts.append(script)
+        self._frida_sessions.append(frida_session)
         return script
 
     def attach_all(self, invoke: str | None = None) -> list:
@@ -94,6 +96,25 @@ class WidevineSession:
             getattr(script.exports, invoke)()
         if pid is not None:
             self._device.resume(pid)
+
+    def close(self) -> None:
+        """Best-effort unload of injected scripts and detach of sessions.
+
+        Used before a recovery re-attach so stale hooks cannot remain
+        double-installed in the target process after frida-server restarts.
+        """
+        for script in list(self._scripts):
+            try:
+                script.unload()
+            except Exception:
+                pass
+        self._scripts.clear()
+        for frida_session in list(self._frida_sessions):
+            try:
+                frida_session.detach()
+            except Exception:
+                pass
+        self._frida_sessions.clear()
 
     def invoke(self, export_name: str, *args) -> list:
         """Call a named rpc export on every currently loaded script and

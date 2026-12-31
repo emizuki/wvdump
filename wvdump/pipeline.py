@@ -24,6 +24,7 @@ from wvdump.errors import (
     DeviceOfflineError,
     FridaError,
     IncompleteIdentity,
+    NoWidevineProcess,
     UnsupportedCdm,
 )
 from wvdump.keybox import parse_keybox
@@ -309,10 +310,25 @@ def _run_session_with_recovery(
                 "restarting and re-attaching...",
                 flush=True,
             )
+            session.close()
             fridaserver.ensure_frida_server(dev)
-            session = make_session()
+            try:
+                session = make_session()
+            except (
+                NoWidevineProcess,
+                frida.RPCException,
+                frida.InvalidOperationError,
+                frida.ProcessNotFoundError,
+                FridaError,
+            ) as exc:
+                print(
+                    f"[wvdump] re-attach failed: {exc}; stopping capture "
+                    "with whatever was captured so far.",
+                    flush=True,
+                )
+                break
             print(
-                "[wvdump] re-attached to Widevine HAL; continuing capture",
+                "[wvdump] re-attached; continuing capture",
                 flush=True,
             )
     return session
@@ -335,16 +351,20 @@ def run_capture(dev, package: str, out_path: str, timeout: float = 15.0) -> Capt
     def on_log(payload, data):
         print(f"[agent] {payload.get('message', '')}")
 
-    session = WidevineSession(AGENT_SOURCE, device_name=dev.serial)
-    for kind in ("pssh", "license_request", "license_url", "license_headers"):
-        session.on(kind, lambda payload, data: collector.feed(payload))
-    session.on("log", on_log)
+    def make_session():
+        session = WidevineSession(AGENT_SOURCE, device_name=dev.serial)
+        for kind in ("pssh", "license_request", "license_url", "license_headers"):
+            session.on(kind, lambda payload, data: collector.feed(payload))
+        session.on("log", on_log)
+        session.attach_app(package, invoke="hookJava")
+        return session
 
     try:
-        session.attach_app(package, invoke="hookJava")
         # Wait for a correlated license POST (collector.ready), not merely any
         # url/headers -- otherwise we'd stop at the first unrelated request.
-        session.run(timeout=timeout, until=lambda: collector.ready)
+        _run_session_with_recovery(
+            dev, make_session, timeout, lambda: collector.ready
+        )
     except (frida.RPCException, FridaError) as exc:
         print(
             f"[wvdump] capture attach/hook failed: {exc}; "
@@ -475,14 +495,19 @@ def run_capture_stream(dev, package: str, out_dir: str,
     def feed(payload, data):
         collector.feed(payload, on_pair=fetch_keys_cb)
 
-    session = WidevineSession(AGENT_SOURCE, device_name=getattr(dev, "serial", None))
-    for kind in ("pssh", "license_request"):
-        session.on(kind, feed)
-    session.on("log", on_log)
+    def make_session():
+        session = WidevineSession(
+            AGENT_SOURCE, device_name=getattr(dev, "serial", None)
+        )
+        for kind in ("pssh", "license_request"):
+            session.on(kind, feed)
+        session.on("log", on_log)
+        session.attach_app(package, invoke="hookJava")
+        return session
+
     try:
         try:
-            session.attach_app(package, invoke="hookJava")
-            session.run(timeout=timeout)
+            _run_session_with_recovery(dev, make_session, timeout, lambda: False)
         except (frida.RPCException, FridaError) as exc:
             print(f"[wvdump] capture attach/hook failed: {exc}", flush=True)
             return collector.out_dir

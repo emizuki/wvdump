@@ -1,6 +1,6 @@
 import json
 
-from wvdump import pipeline
+from wvdump import fridaserver, pipeline
 from wvdump.models import CaptureTemplate, ContentKey
 
 
@@ -9,6 +9,7 @@ class _FakeStreamSession:
 
     def __init__(self, agent_source, device_name=None):
         self._handlers = {}
+        self._emitted = False
 
     def on(self, kind, handler):
         self._handlers[kind] = handler
@@ -17,6 +18,9 @@ class _FakeStreamSession:
         pass
 
     def run(self, timeout=None, until=None):
+        if self._emitted:
+            return
+        self._emitted = True
         self._handlers["pssh"]({"data": "AAAA"}, None)
         self._handlers["license_request"](
             {"kind": "license_request", "url": "https://lic/1",
@@ -30,13 +34,14 @@ class _FakeStreamSession:
 
 def test_run_capture_stream_saves_all_pairs(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "WidevineSession", _FakeStreamSession)
+    monkeypatch.setattr(fridaserver, "server_running", lambda dev: True)
     monkeypatch.setattr(
         pipeline, "fetch_keys",
         lambda wvd_bytes, tmpl: [ContentKey("eb67", "100b", "CONTENT")],
     )
     collected = []
     out = pipeline.run_capture_stream(
-        _FakeStreamSession(""), "com.example", str(tmp_path),
+        _FakeStreamSession(""), "com.example", str(tmp_path), timeout=0.05,
         wvd=b"WVD", on_keys=lambda keys: collected.extend(keys),
     )
     assert (tmp_path / "capture-0001.json").exists()

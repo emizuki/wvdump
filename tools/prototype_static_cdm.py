@@ -104,7 +104,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default="out/static-prototype")
     parser.add_argument("--pssh", default=DEFAULT_PSSH)
     parser.add_argument("--scan-seconds", type=float, default=10.0)
-    parser.add_argument("--interval-ms", type=int, default=20)
+    parser.add_argument("--interval-ms", type=int, default=100)
     parser.add_argument("--no-reprovision", action="store_true",
                         help="skip wiping credentials/restarting the DRM HAL")
     args = parser.parse_args(argv)

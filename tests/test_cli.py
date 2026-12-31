@@ -6,7 +6,12 @@ import pytest
 from pywidevine.license_protocol_pb2 import ClientIdentification
 
 from wvdump import adb, cli, fridaserver, pipeline
-from wvdump.errors import DeviceError, DeviceOfflineError, UnsupportedCdm
+from wvdump.errors import (
+    DeviceError,
+    DeviceOfflineError,
+    NoWidevineProcess,
+    UnsupportedCdm,
+)
 from wvdump.models import ContentKey, CaptureTemplate
 
 def test_run_keys_writes_keys_json(tmp_path, monkeypatch):
@@ -221,6 +226,9 @@ def test_run_session_with_recovery_restarts_frida_after_offline(monkeypatch):
             if self.index == 2:
                 state["done"] = True
 
+        def close(self):
+            pass
+
     def make_session():
         session = FakeSession(len(sessions) + 1)
         sessions.append(session)
@@ -253,6 +261,82 @@ def test_run_session_with_recovery_restarts_frida_after_offline(monkeypatch):
     assert len(sessions) == 2
     assert calls["ensure"] == 1
     assert state["done"]
+    assert clock["t"] <= 5.0
+
+
+def test_run_session_with_recovery_does_not_extend_deadline(monkeypatch):
+    clock = {"t": 0.0}
+    sessions = []
+
+    class FakeSession:
+        def run(self, timeout=None, until=None):
+            clock["t"] += timeout
+
+        def close(self):
+            pass
+
+    def make_session():
+        session = FakeSession()
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(fridaserver, "server_running", lambda dev: False)
+    monkeypatch.setattr(fridaserver, "ensure_frida_server", lambda dev: None)
+
+    pipeline._run_session_with_recovery(
+        _FakeDevice(),
+        make_session,
+        timeout=5.0,
+        until=lambda: False,
+        poll_seconds=2.0,
+        clock=lambda: clock["t"],
+    )
+
+    assert clock["t"] == 5.0
+    assert len(sessions) == 3
+
+
+def test_run_session_with_recovery_stops_gracefully_when_reattach_fails(
+    monkeypatch, capsys
+):
+    clock = {"t": 0.0}
+    sessions = []
+    calls = {"make": 0}
+
+    class FakeSession:
+        def __init__(self):
+            self.closed = False
+
+        def run(self, timeout=None, until=None):
+            clock["t"] += timeout
+
+        def close(self):
+            self.closed = True
+
+    def make_session():
+        calls["make"] += 1
+        if calls["make"] > 1:
+            raise NoWidevineProcess("no DRM/Widevine process found")
+        session = FakeSession()
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(fridaserver, "server_running", lambda dev: False)
+    monkeypatch.setattr(fridaserver, "ensure_frida_server", lambda dev: None)
+
+    result = pipeline._run_session_with_recovery(
+        _FakeDevice(),
+        make_session,
+        timeout=10.0,
+        until=lambda: False,
+        poll_seconds=1.0,
+        clock=lambda: clock["t"],
+    )
+
+    assert result is sessions[0]
+    assert sessions[0].closed
+    assert "re-attach failed" in capsys.readouterr().out
+    assert clock["t"] < 10.0
 
 
 def test_run_device_falls_back_when_wvd_build_fails(tmp_path, monkeypatch):
@@ -300,9 +384,12 @@ def test_run_capture_returns_cleanly_when_never_ready(tmp_path, monkeypatch):
     completes. run_capture must not raise IncompleteIdentity in that case --
     it should log and return None without writing capture.json."""
     monkeypatch.setattr(pipeline, "WidevineSession", _FakeNeverReadySession)
+    monkeypatch.setattr(fridaserver, "server_running", lambda dev: True)
     out = tmp_path / "capture.json"
 
-    result = pipeline.run_capture(_FakeDevice(), "com.example.app", str(out))  # must not raise
+    result = pipeline.run_capture(
+        _FakeDevice(), "com.example.app", str(out), timeout=0.05
+    )  # must not raise
 
     assert result is None
     assert not out.exists()

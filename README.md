@@ -171,13 +171,16 @@ warning. `frida-server` startup is hardened: `nohup` launch via adb
 closed), a 90 s poll with progress every 10 s, a 3 s survival check and one
 retry. Transient `device offline` transport errors are waited out and the
 server is re-checked and reused if it survived (no duplicate launch), or
-restarted if the offline transition killed it. During the `device` capture
-window liveness is also checked every ~2 s: if `frida-server` disappears
-mid-capture it is restarted and the HAL hooks are re-attached while keeping
-captured state and the remaining timeout (live-tested by killing
-`frida-server` during `--reprovision`, then triggering the relay; the run
-still wrote a valid `.wvd`). Terminal transport errors are reported as a
-clean `DeviceError`.
+restarted if the offline transition killed it. During `device` capture,
+`capture`, and `capture --stream` windows liveness is checked every ~2 s: if
+`frida-server` disappears mid-capture the previous scripts are unloaded and
+the hooks are re-attached after restarting the server, preserving captured
+state and the remaining timeout. A failed re-attach (e.g. the target process
+or DRM HAL is gone) is logged and the run stops with whatever was captured
+instead of raising. Live-tested on an API 28 arm64 AVD: killing
+`frida-server` mid-`--reprovision`, mid-`capture`, and mid-`capture --stream`
+all restarted and re-attached; the `--reprovision` run still wrote a valid
+`.wvd`. Terminal transport errors are reported as a clean `DeviceError`.
 
 ### `keys`
 
