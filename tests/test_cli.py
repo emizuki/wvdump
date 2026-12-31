@@ -373,7 +373,9 @@ def test_run_session_with_recovery_stops_gracefully_when_restart_fails(
     )
 
     assert result is sessions[0]
-    assert "re-attach failed" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "restart failed" in out
+    assert "re-attach failed" not in out
     assert clock["t"] < 10.0
 
 

@@ -55,6 +55,23 @@ def test_run_capture_stream_saves_all_pairs(tmp_path, monkeypatch):
     assert collected == [ContentKey("eb67", "100b", "CONTENT")]
 
 
+def test_run_capture_stream_polls_liveness_less_often_than_default(tmp_path, monkeypatch):
+    seen = {}
+
+    def spy(dev, make_session, timeout, until, **kwargs):
+        seen.update(kwargs)
+        return None
+
+    monkeypatch.setattr(pipeline, "WidevineSession", _FakeStreamSession)
+    monkeypatch.setattr(pipeline, "_run_session_with_recovery", spy)
+
+    pipeline.run_capture_stream(
+        _FakeStreamSession(""), "com.example", str(tmp_path), timeout=30.0
+    )
+
+    assert seen.get("poll_seconds") >= 5.0
+
+
 def test_key_fetcher_worker_replays_pairs_off_thread(monkeypatch):
     replayed = []
     monkeypatch.setattr(

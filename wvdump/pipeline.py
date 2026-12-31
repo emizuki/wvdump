@@ -272,6 +272,17 @@ def run_device(dev, out_dir: str, timeout: float = 10.0, reprovision: bool = Fal
     return str(out)
 
 
+_RECOVERY_ERRORS = (
+    WvdumpError,
+    frida.RPCException,
+    frida.InvalidOperationError,
+    frida.ProcessNotFoundError,
+    frida.TransportError,
+    frida.ServerNotRunningError,
+    frida.TimedOutError,
+)
+
+
 def _run_session_with_recovery(
     dev,
     make_session,
@@ -313,16 +324,16 @@ def _run_session_with_recovery(
             session.close()
             try:
                 fridaserver.ensure_frida_server(dev)
+            except _RECOVERY_ERRORS as exc:
+                print(
+                    f"[wvdump] restart failed: {exc}; stopping capture "
+                    "with whatever was captured so far.",
+                    flush=True,
+                )
+                break
+            try:
                 session = make_session()
-            except (
-                WvdumpError,
-                frida.RPCException,
-                frida.InvalidOperationError,
-                frida.ProcessNotFoundError,
-                frida.TransportError,
-                frida.ServerNotRunningError,
-                frida.TimedOutError,
-            ) as exc:
+            except _RECOVERY_ERRORS as exc:
                 print(
                     f"[wvdump] re-attach failed: {exc}; stopping capture "
                     "with whatever was captured so far.",
@@ -509,7 +520,11 @@ def run_capture_stream(dev, package: str, out_dir: str,
 
     try:
         try:
-            _run_session_with_recovery(dev, make_session, timeout, lambda: False)
+            # Stream mode can run for up to 1800s; checking adb liveness every
+            # 2s would spawn hundreds of extra `ps -A` calls for little gain.
+            _run_session_with_recovery(
+                dev, make_session, timeout, lambda: False, poll_seconds=5.0
+            )
         except (frida.RPCException, FridaError) as exc:
             print(f"[wvdump] capture attach/hook failed: {exc}", flush=True)
             return collector.out_dir

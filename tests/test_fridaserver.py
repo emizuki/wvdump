@@ -83,10 +83,21 @@ def test_ensure_frida_server_retries_when_server_dies(monkeypatch):
     fake = _ShellFake(iter(["uid=0\n", "arm64-v8a\n"]))
     fake._sync = _ShellFake._Sync(fake)
     fake.sync = fake._sync
-    # initial check, poll running, survive-check died, retry-top still dead,
-    # poll running, survive-check running
-    running_states = iter([False, True, False, False, True, True])
-    monkeypatch.setattr(fridaserver, "server_running", lambda dev: next(running_states))
+    # Stateful fake: the first launched server dies before its survival
+    # check, so the retry launch is the one that stays up. Deriving state
+    # from the launch count survives future refactors of the check order.
+    per_launch = {"checks": 0}
+
+    def running(dev):
+        launches = sum("nohup" in call for call in fake.calls)
+        if launches == 0:
+            return False
+        if launches == 1:
+            per_launch["checks"] += 1
+            return per_launch["checks"] == 1
+        return True
+
+    monkeypatch.setattr(fridaserver, "server_running", running)
     monkeypatch.setattr(fridaserver.time, "sleep", lambda s: None)
     fridaserver.ensure_frida_server(fake)
     launches = [c for c in fake.calls if "nohup" in c]

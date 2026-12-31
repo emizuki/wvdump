@@ -175,9 +175,10 @@ restarted if the offline transition killed it. During `device` capture,
 `capture`, and `capture --stream` windows liveness is checked every ~2 s: if
 `frida-server` disappears mid-capture the previous scripts are unloaded and
 the hooks are re-attached after restarting the server, preserving captured
-state and the remaining timeout. A failed re-attach (e.g. the target process
-or DRM HAL is gone) is logged and the run stops with whatever was captured
-instead of raising. Live-tested on an API 28 arm64 AVD: killing
+state and the remaining timeout (liveness is checked every ~2s for `device`
+and `capture`, ~5s for `capture --stream`). A failed restart or re-attach
+(e.g. the target process or DRM HAL is gone) is logged and the run stops with
+whatever was captured instead of raising. Live-tested on an API 28 arm64 AVD: killing
 `frida-server` mid-`--reprovision`, mid-`capture`, and mid-`capture --stream`
 all restarted and re-attached; the `--reprovision` run still wrote a valid
 `.wvd`. Terminal transport errors are reported as a clean `DeviceError`.
